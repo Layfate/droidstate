@@ -60,6 +60,13 @@ pub fn tracing() -> bool {
     *ON.get_or_init(|| std::env::var_os("DROIDSTATE_TRACE").is_some_and(|v| v != "0"))
 }
 
+/// Print one trace line (for callers outside this module).
+pub fn trace_line(msg: &str) {
+    if tracing() {
+        eprintln!("[adb] {msg}");
+    }
+}
+
 macro_rules! trace {
     ($($t:tt)*) => {
         if tracing() {

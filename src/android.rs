@@ -746,7 +746,7 @@ pub fn parallelism() -> usize {
         .ok()
         .and_then(|v| v.parse().ok())
         .filter(|n: &usize| *n >= 1)
-        .unwrap_or(6)
+        .unwrap_or(4)
         .min(16)
 }
 
@@ -848,8 +848,30 @@ impl AdbTarget {
     }
 
     /// Run a read-only query and insist it succeeded.
+    /// Run a read-only query. Reads change nothing, so a stream that the
+    /// device drops (seen on busy emulators and flaky Wi-Fi) is retried;
+    /// commands that change state never go through here.
+    fn query(&self, cmd: &str) -> Result<ShellOutput> {
+        let mut wait = std::time::Duration::from_millis(200);
+        let mut attempt = 1;
+        loop {
+            match self.shell(cmd) {
+                Ok(out) => return Ok(out),
+                Err(e) if attempt < 3 => {
+                    crate::adb::trace_line(&format!(
+                        "read `{cmd}` failed ({e:#}); retrying in {wait:?}"
+                    ));
+                    std::thread::sleep(wait);
+                    wait *= 3;
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     fn read(&self, cmd: &str) -> Result<String> {
-        let out = self.shell(cmd)?;
+        let out = self.query(cmd)?;
         if out.exit_code != 0 {
             bail!("`{cmd}` failed on device: {}", out.combined());
         }
@@ -890,12 +912,12 @@ impl Target for AdbTarget {
     }
 
     fn permissions(&self, pkg: &str) -> Result<Option<PkgPermissions>> {
-        let out = self.shell(&format!("dumpsys package {}", q(pkg)))?;
+        let out = self.query(&format!("dumpsys package {}", q(pkg)))?;
         Ok(parse_dumpsys_permissions(&out.stdout, pkg))
     }
 
     fn appop(&self, pkg: &str, op: &str) -> Result<String> {
-        let out = self.shell(&format!("cmd appops get --user 0 {} {}", q(pkg), q(op)))?;
+        let out = self.query(&format!("cmd appops get --user 0 {} {}", q(pkg), q(op)))?;
         if let Some(err) = output_failed(&out) {
             bail!("reading appop {op} for {pkg}: {err}");
         }
@@ -903,7 +925,7 @@ impl Target for AdbTarget {
     }
 
     fn role_holders(&self, role: &str) -> Result<Vec<String>> {
-        let out = self.shell(&format!("cmd role get-role-holders --user 0 {}", q(role)))?;
+        let out = self.query(&format!("cmd role get-role-holders --user 0 {}", q(role)))?;
         if let Some(err) = output_failed(&out) {
             bail!("reading role {role}: {err}");
         }

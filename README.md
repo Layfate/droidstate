@@ -234,7 +234,7 @@ Useful environment variables: `ANDROID_SERIAL` (default device), `ADB_SERVER_SOC
 `ANDROID_ADB_SERVER_PORT` (non-default adb server), `DROIDSTATE_HOME` (where undo
 snapshots are kept; defaults to your OS's local data directory), and
 `DROIDSTATE_TRACE=1` (log every adb command with timings), and `DROIDSTATE_PARALLEL`
-(how many adb streams to read with at once; default 6, `1` to disable).
+(how many adb streams to read with at once; default 4, `1` to disable).
 
 ## How it works
 

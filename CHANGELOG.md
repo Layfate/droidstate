@@ -21,7 +21,8 @@
   over Wi-Fi): permissions for many apps come from one `dumpsys package packages`
   (apps it can't fully answer for, like shared-user system apps, are still read one
   by one), and app-ops, roles, settings and package lists are read in parallel.
-  Plans are identical to before. `DROIDSTATE_PARALLEL` controls the parallelism.
+  Plans are identical to before. `DROIDSTATE_PARALLEL` controls the parallelism (default 4). Read-only queries are
+  retried when the device drops a stream; changes are never retried.
 - `plan` and `drift` exit `1` when the plan is blocked, and a blocked plan no
   longer claims the device "matches the profile".
 - `{ fdroid = true }` and `{ manual = true }` table forms, so they can carry a pin.
