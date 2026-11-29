@@ -3,7 +3,7 @@
 //! plan → apply → drift → undo without hardware.
 
 use crate::android::{
-    Action, DeviceInfo, Namespace, PackageInventory, PkgPermissions, Source, Target,
+    Action, DeviceInfo, Namespace, PackageInventory, PkgPermissions, PowerWhitelist, Source, Target,
 };
 use crate::fetch::{Installed, Installer};
 use anyhow::{Result, bail};
@@ -20,6 +20,8 @@ pub struct State {
     pub perms: BTreeMap<String, PkgPermissions>,
     pub appops: BTreeMap<(String, String), String>,
     pub roles: BTreeMap<String, Vec<String>>,
+    pub night_mode: String,
+    pub power: PowerWhitelist,
 }
 
 pub struct FakeDevice {
@@ -83,6 +85,9 @@ impl FakeDevice {
             vec!["com.android.chrome".into()],
         );
         s.roles.insert("android.app.role.SMS".into(), vec![]);
+        s.night_mode = "no".into();
+        s.power.system.insert("com.android.shell".into());
+        s.power.user.insert("org.example.notes".into());
         Self {
             info: DeviceInfo {
                 serial: "fake-1".into(),
@@ -163,6 +168,14 @@ impl Target for FakeDevice {
             .unwrap_or_default())
     }
 
+    fn night_mode(&self) -> Result<String> {
+        Ok(self.state.borrow().night_mode.clone())
+    }
+
+    fn power_whitelist(&self) -> Result<PowerWhitelist> {
+        Ok(self.state.borrow().power.clone())
+    }
+
     fn run(&self, action: &Action) -> Result<()> {
         let desc = action.describe();
         if let Some(f) = self.fail_on.borrow().as_deref()
@@ -208,6 +221,7 @@ impl Target for FakeDevice {
                     bail!("Failure [DELETE_FAILED_INTERNAL_ERROR]");
                 }
                 s.perms.remove(package);
+                s.power.user.remove(package);
             }
             Action::PutSetting {
                 namespace,
@@ -251,6 +265,16 @@ impl Target for FakeDevice {
                     .entry(role.clone())
                     .or_default()
                     .retain(|p| p != package);
+            }
+            Action::SetNightMode { mode } => s.night_mode = mode.clone(),
+            Action::BatteryUnrestrict { package } => {
+                if !installed(&s, package) {
+                    bail!("Unknown package: {package}");
+                }
+                s.power.user.insert(package.clone());
+            }
+            Action::BatteryOptimize { package } => {
+                s.power.user.remove(package);
             }
             Action::InstallApk { .. } => bail!("use install()"),
         }
@@ -346,6 +370,13 @@ mod tests {
 
         [roles]
         browser = "org.fossify.gallery"
+
+        [display]
+        dark_mode = "on"
+
+        [battery]
+        unrestricted = ["org.fossify.gallery", "com.android.chrome", "com.android.shell"]
+        optimized = ["org.example.notes", "com.facebook.appmanager"]
     "#;
 
     fn desired(text: &str) -> crate::config::Desired {
@@ -426,6 +457,15 @@ mod tests {
                     "ignore"
                 ),
                 (Role, "browser", "com.android.chrome", "org.fossify.gallery"),
+                (Display, "dark mode", "off", "on"),
+                (Battery, "com.android.chrome", "optimized", "unrestricted"),
+                (Battery, "org.example.notes", "unrestricted", "optimized"),
+                (
+                    Battery,
+                    "org.fossify.gallery",
+                    "(new install)",
+                    "unrestricted"
+                ),
             ]
         );
         assert!(p.blockers.is_empty(), "{:?}", p.blockers);
@@ -465,6 +505,8 @@ mod tests {
         assert_eq!(after.disabled, before.disabled);
         assert_eq!(after.settings, before.settings);
         assert_eq!(after.roles, before.roles);
+        assert_eq!(after.night_mode, before.night_mode);
+        assert_eq!(after.power, before.power);
         assert_eq!(
             after.perms.get("com.android.chrome"),
             before.perms.get("com.android.chrome")
@@ -474,6 +516,22 @@ mod tests {
         }
         assert!(store.latest_active(&dev.info).unwrap().is_none());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn system_battery_exemptions_are_skipped_with_a_note() {
+        let dev = FakeDevice::new();
+        let want = desired(
+            "[battery]
+optimized = [\"com.android.shell\"]",
+        );
+        let p = plan::build(&dev, &want, PlanOptions::default()).unwrap();
+        assert!(p.is_clean(), "{:#?}", p.changes);
+        assert!(
+            p.notes.iter().any(|n| n.contains("by the system")),
+            "{:?}",
+            p.notes
+        );
     }
 
     #[test]

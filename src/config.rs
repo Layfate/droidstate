@@ -41,6 +41,28 @@ struct RawFile {
     appops: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default)]
     roles: BTreeMap<String, String>,
+    #[serde(default)]
+    display: RawDisplay,
+    #[serde(default)]
+    battery: RawBattery,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDisplay {
+    /// `cmd uimode night`: "on", "off", "auto" (or true/false).
+    dark_mode: Option<toml::Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBattery {
+    /// Exempt from battery optimization (the Doze whitelist).
+    #[serde(default)]
+    unrestricted: Vec<String>,
+    /// Back under battery optimization.
+    #[serde(default)]
+    optimized: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -151,6 +173,10 @@ pub struct Desired {
     pub permissions: BTreeMap<(String, String), bool>,
     pub appops: BTreeMap<(String, String), String>,
     pub roles: BTreeMap<String, String>,
+    /// Night mode as `cmd uimode night` spells it: yes, no, auto, ...
+    pub dark_mode: Option<String>,
+    /// Package -> exempt from battery optimization?
+    pub battery: BTreeMap<String, bool>,
 }
 
 impl Desired {
@@ -176,6 +202,8 @@ impl Desired {
             && self.permissions.is_empty()
             && self.appops.is_empty()
             && self.roles.is_empty()
+            && self.dark_mode.is_none()
+            && self.battery.is_empty()
     }
 }
 
@@ -446,7 +474,48 @@ fn merge(d: &mut Desired, raw: RawFile, label: &str, base_dir: &Path) -> Result<
         }
         d.roles.insert(role, pkg);
     }
+
+    if let Some(v) = &raw.display.dark_mode {
+        d.dark_mode = Some(dark_mode_value(v)?);
+    }
+
+    let mut here = BTreeSet::new();
+    for (list, unrestricted) in [
+        (&raw.battery.unrestricted, true),
+        (&raw.battery.optimized, false),
+    ] {
+        for pkg in list {
+            if !valid_package(pkg, false) {
+                bail!("invalid package name `{pkg}` in [battery]");
+            }
+            if !here.insert(pkg.clone()) {
+                bail!("{pkg} is in [battery] both unrestricted and optimized");
+            }
+            d.battery.insert(pkg.clone(), unrestricted);
+        }
+    }
     Ok(())
+}
+
+/// `[display] dark_mode`, as the word `cmd uimode night` takes.
+pub fn dark_mode_value(v: &toml::Value) -> Result<String> {
+    let word = match v {
+        toml::Value::Boolean(true) => "yes",
+        toml::Value::Boolean(false) => "no",
+        toml::Value::String(s) => match s.to_ascii_lowercase().as_str() {
+            "on" | "yes" | "dark" => "yes",
+            "off" | "no" | "light" => "no",
+            "auto" => "auto",
+            "custom_schedule" => "custom_schedule",
+            "custom_bedtime" => "custom_bedtime",
+            _ => "",
+        },
+        _ => "",
+    };
+    if word.is_empty() {
+        bail!("[display] dark_mode must be \"on\", \"off\" or \"auto\" (or true/false), not {v}");
+    }
+    Ok(word.to_string())
 }
 
 /// An `[install]` value: the source, plus an optional signer pin.
@@ -797,6 +866,59 @@ mod tests {
                 r#"[permissions."com.x"]
             grant = ["CAMERA"]
             revoke = ["android.permission.CAMERA"]"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn dark_mode_and_battery() {
+        let d = parse(
+            r#"[display]
+            dark_mode = "On"
+            [battery]
+            unrestricted = ["org.signal"]
+            optimized = ["com.x"]"#,
+        )
+        .unwrap();
+        assert_eq!(d.dark_mode.as_deref(), Some("yes"));
+        assert!(d.battery["org.signal"]);
+        assert!(!d.battery["com.x"]);
+        assert!(!d.is_empty());
+        for (v, want) in [("false", "no"), ("\"auto\"", "auto"), ("\"off\"", "no")] {
+            let d = parse(&format!(
+                "[display]
+dark_mode = {v}"
+            ))
+            .unwrap();
+            assert_eq!(d.dark_mode.as_deref(), Some(want));
+        }
+        assert!(
+            parse(
+                "[display]
+dark_mode = \"sometimes\""
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                "[display]
+dark_mode = 1"
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                r#"[battery]
+            unrestricted = ["com.x"]
+            optimized = ["com.x"]"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                "[battery]
+unrestricted = [\"com.x; reboot\"]"
             )
             .is_err()
         );

@@ -56,7 +56,7 @@ does:
 | Shows what will change before changing it | — | `plan` |
 | Only touches what differs; safe to re-run | — | yes |
 | Notices when the device drifts (OTA, factory reset) | — | `drift` (exit code 2) |
-| Undo | sometimes, for packages | every change: packages, settings, permissions, app-ops, default apps |
+| Undo | sometimes, for packages | every change: packages, settings, permissions, app-ops, default apps, dark mode, battery |
 | Same setup on a new phone | re-run and hope | `apply` |
 | Shareable, composable profiles | copy-paste lists | `extends = ["droidstate:private-dns-quad9", "../family.toml"]` |
 | Guards against bricking | rarely | critical-package list, broad-glob guard, device guards |
@@ -144,7 +144,21 @@ RUN_IN_BACKGROUND = "ignore"            # allow | ignore | deny | default | fore
 
 [roles]
 browser = "org.mozilla.fennec_fdroid"   # browser | dialer | sms | home | assistant | full role id
+
+[display]
+dark_mode = "on"                        # on | off | auto
+
+[battery]
+unrestricted = ["org.thoughtcrime.securesms", "com.nextcloud.client"]  # exempt from battery optimization
+optimized = ["com.example.app"]                                         # back under battery optimization
 ```
+
+**Dark mode and battery.** `dark_mode` goes through `cmd uimode night`, which applies
+immediately (writing the `ui_night_mode` setting directly often doesn't take effect
+until a reboot). `unrestricted` is Settings > Battery > *Unrestricted*: the app is left
+out of Doze and App Standby, which keeps messengers and sync apps alive. Apps the system
+image exempts can't be put back under optimization over adb, so the plan skips them with
+a note. To *restrict* an app instead, use `[appops."<pkg>"] RUN_ANY_IN_BACKGROUND = "ignore"`.
 
 **Installs are checked before they happen.** Every APK is opened and inspected first:
 its package name must match the profile entry, its minimum SDK must fit the device, its

@@ -36,3 +36,11 @@ RUN_IN_BACKGROUND = "ignore"
 
 [roles]
 browser = "acr.browser.lightning"
+
+[display]
+dark_mode = "on"
+
+# One app that is already installed, one that this profile installs (its
+# exemption has no undo step: uninstalling the app drops it).
+[battery]
+unrestricted = ["com.android.chrome", "acr.browser.lightning"]

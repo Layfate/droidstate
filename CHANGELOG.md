@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- `[display] dark_mode = "on" | "off" | "auto"`, applied with `cmd uimode night` so it
+  takes effect immediately; captured and undone like everything else.
+- `[battery] unrestricted` / `optimized` package lists: exempt apps from battery
+  optimization (Doze) or put them back. Apps the system exempts are skipped with a note.
+
 ## [0.2.0] - 2026-11-29
 
 ### Added

@@ -472,7 +472,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 + d.settings.len()
                 + d.permissions.len()
                 + d.appops.len()
-                + d.roles.len();
+                + d.roles.len()
+                + d.battery.len()
+                + usize::from(d.dark_mode.is_some());
             anstream::println!(
                 "{} {} ({} rule(s) from {})",
                 paint(GREEN, "valid:"),

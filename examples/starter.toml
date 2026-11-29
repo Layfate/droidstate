@@ -54,3 +54,10 @@ enable = []
 
 # [roles]
 # browser = "org.mozilla.fennec_fdroid" # browser | dialer | sms | home | assistant
+
+# [display]
+# dark_mode = "on"                      # on | off | auto
+
+# [battery]
+# unrestricted = ["org.thoughtcrime.securesms"]  # exempt from battery optimization
+# optimized = []                                 # back under battery optimization

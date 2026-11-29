@@ -176,6 +176,9 @@ pub fn satisfied(target: &dyn Target, a: &Action) -> Result<bool> {
         Action::RemoveRoleHolder { role, package } => {
             !target.role_holders(role)?.iter().any(|h| h == package)
         }
+        Action::SetNightMode { mode } => &target.night_mode()? == mode,
+        Action::BatteryUnrestrict { package } => target.power_whitelist()?.contains(package),
+        Action::BatteryOptimize { package } => !target.power_whitelist()?.user.contains(package),
     })
 }
 

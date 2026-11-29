@@ -445,6 +445,61 @@ pub fn parse_role_holders(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// `cmd uimode night` prints `Night mode: yes`.
+pub fn parse_night_mode(text: &str) -> Option<String> {
+    text.lines().find_map(|l| {
+        let m = l.trim().strip_prefix("Night mode:")?.trim();
+        (!m.is_empty() && m.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+            .then(|| m.to_string())
+    })
+}
+
+/// How a `cmd uimode night` word reads in a plan.
+pub fn night_mode_label(mode: &str) -> &str {
+    match mode {
+        "yes" => "on",
+        "no" => "off",
+        other => other,
+    }
+}
+
+/// Apps exempt from battery optimization (Settings > Battery > Unrestricted).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PowerWhitelist {
+    /// Added by the user (or adb); can be removed.
+    pub user: BTreeSet<String>,
+    /// Exempted by the system image; adb can't take these out.
+    pub system: BTreeSet<String>,
+}
+
+impl PowerWhitelist {
+    pub fn contains(&self, pkg: &str) -> bool {
+        self.user.contains(pkg) || self.system.contains(pkg)
+    }
+}
+
+/// `cmd deviceidle whitelist` prints `user,pkg,uid` / `system,pkg,uid`
+/// lines. `system-excidle` is a different list (exempt only from light idle
+/// in some cases) and isn't what Settings shows as "Unrestricted".
+pub fn parse_power_whitelist(text: &str) -> PowerWhitelist {
+    let mut w = PowerWhitelist::default();
+    for line in text.lines() {
+        let mut parts = line.trim().split(',');
+        let (Some(kind), Some(pkg)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if !valid_package(pkg, false) {
+            continue;
+        }
+        match kind {
+            "user" => w.user.insert(pkg.to_string()),
+            "system" => w.system.insert(pkg.to_string()),
+            _ => false,
+        };
+    }
+    w
+}
+
 // ------------------------------------------------------------------- actions
 
 /// Where an app to install comes from.
@@ -545,6 +600,18 @@ pub enum Action {
         role: String,
         package: String,
     },
+    /// `cmd uimode night <mode>`: dark theme on, off or automatic.
+    SetNightMode {
+        mode: String,
+    },
+    /// `cmd deviceidle whitelist +pkg`: exempt from battery optimization.
+    BatteryUnrestrict {
+        package: String,
+    },
+    /// `cmd deviceidle whitelist -pkg`: back under battery optimization.
+    BatteryOptimize {
+        package: String,
+    },
 }
 
 impl Action {
@@ -602,6 +669,13 @@ impl Action {
                     q(package)
                 )
             }
+            Action::SetNightMode { mode } => format!("cmd uimode night {}", q(mode)),
+            Action::BatteryUnrestrict { package } => {
+                format!("cmd deviceidle whitelist {}", q(&format!("+{package}")))
+            }
+            Action::BatteryOptimize { package } => {
+                format!("cmd deviceidle whitelist {}", q(&format!("-{package}")))
+            }
         })
     }
 
@@ -618,8 +692,12 @@ impl Action {
             | Action::Revoke { package, .. }
             | Action::SetAppop { package, .. }
             | Action::AddRoleHolder { package, .. }
-            | Action::RemoveRoleHolder { package, .. } => Some(package),
-            Action::PutSetting { .. } | Action::DeleteSetting { .. } => None,
+            | Action::RemoveRoleHolder { package, .. }
+            | Action::BatteryUnrestrict { package }
+            | Action::BatteryOptimize { package } => Some(package),
+            Action::PutSetting { .. }
+            | Action::DeleteSetting { .. }
+            | Action::SetNightMode { .. } => None,
         }
     }
 
@@ -654,6 +732,13 @@ impl Action {
             }
             Action::RemoveRoleHolder { role, package } => {
                 format!("remove {package} as {} app", role_alias(role))
+            }
+            Action::SetNightMode { mode } => format!("dark mode {}", night_mode_label(mode)),
+            Action::BatteryUnrestrict { package } => {
+                format!("exempt {package} from battery optimization")
+            }
+            Action::BatteryOptimize { package } => {
+                format!("put {package} back under battery optimization")
             }
         }
     }
@@ -696,6 +781,10 @@ pub trait Target {
     fn permissions(&self, pkg: &str) -> Result<Option<PkgPermissions>>;
     fn appop(&self, pkg: &str, op: &str) -> Result<String>;
     fn role_holders(&self, role: &str) -> Result<Vec<String>>;
+    /// `cmd uimode night`: yes, no, auto, custom_schedule, ...
+    fn night_mode(&self) -> Result<String>;
+    /// Apps exempt from battery optimization.
+    fn power_whitelist(&self) -> Result<PowerWhitelist>;
     /// Run any action except [`Action::InstallApk`].
     fn run(&self, action: &Action) -> Result<()>;
     /// Install one APK, or a base APK plus splits (in one session).
@@ -930,6 +1019,27 @@ impl Target for AdbTarget {
             bail!("reading role {role}: {err}");
         }
         Ok(parse_role_holders(&out.stdout))
+    }
+
+    fn night_mode(&self) -> Result<String> {
+        let out = self.query("cmd uimode night")?;
+        if let Some(err) = output_failed(&out) {
+            bail!("reading dark mode: {err}");
+        }
+        parse_night_mode(&out.stdout).with_context(|| {
+            format!(
+                "unexpected `cmd uimode night` output: {}",
+                out.stdout.trim()
+            )
+        })
+    }
+
+    fn power_whitelist(&self) -> Result<PowerWhitelist> {
+        let out = self.query("cmd deviceidle whitelist")?;
+        if let Some(err) = output_failed(&out) {
+            bail!("reading battery optimization exemptions: {err}");
+        }
+        Ok(parse_power_whitelist(&out.stdout))
     }
 
     fn run(&self, action: &Action) -> Result<()> {
@@ -1276,6 +1386,43 @@ feature:android.hardware.vulkan.level=1
             ..Default::default()
         };
         assert!(output_failed(&code).is_some());
+    }
+
+    #[test]
+    fn night_mode_and_power_whitelist_parse() {
+        assert_eq!(
+            parse_night_mode(
+                "Night mode: no
+"
+            )
+            .as_deref(),
+            Some("no")
+        );
+        assert_eq!(
+            parse_night_mode("Night mode: custom_schedule").as_deref(),
+            Some("custom_schedule")
+        );
+        assert_eq!(parse_night_mode("Error: nope"), None);
+        // Real API 35 emulator output, plus one user entry.
+        let w = parse_power_whitelist(
+            "system-excidle,com.android.vending,10154
+             system-excidle,com.google.android.gms,10143
+             system,com.google.android.gms,10143
+             system,com.android.shell,2000
+             user,org.thoughtcrime.securesms,10201
+",
+        );
+        assert!(w.user.contains("org.thoughtcrime.securesms"));
+        assert!(w.system.contains("com.google.android.gms"));
+        assert!(!w.contains("com.android.vending"));
+        assert_eq!(
+            Action::BatteryUnrestrict {
+                package: "org.x".into()
+            }
+            .command()
+            .unwrap(),
+            "cmd deviceidle whitelist '+org.x'"
+        );
     }
 
     #[test]

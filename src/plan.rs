@@ -3,7 +3,8 @@
 //! from what was on the device at plan time.
 
 use crate::android::{
-    Action, DeviceInfo, Namespace, PkgState, Source, Target, glob_match, role_alias,
+    Action, DeviceInfo, Namespace, PkgState, Source, Target, glob_match, night_mode_label,
+    role_alias,
 };
 use crate::config::{Desired, SettingWant, WantPkg, same_setting};
 use anyhow::{Context, Result};
@@ -19,6 +20,8 @@ pub enum Kind {
     Permission,
     Appop,
     Role,
+    Display,
+    Battery,
 }
 
 impl Kind {
@@ -31,6 +34,8 @@ impl Kind {
             Kind::Permission => ("permission", "permissions"),
             Kind::Appop => ("app-op", "app-ops"),
             Kind::Role => ("default app", "default apps"),
+            Kind::Display => ("display setting", "display settings"),
+            Kind::Battery => ("battery exemption", "battery exemptions"),
         };
         format!("{n} {}", if n == 1 { one } else { many })
     }
@@ -43,6 +48,8 @@ impl Kind {
             Kind::Permission => "permissions",
             Kind::Appop => "app-ops",
             Kind::Role => "default apps",
+            Kind::Display => "display",
+            Kind::Battery => "battery optimization",
         }
     }
 }
@@ -792,6 +799,67 @@ pub fn build(target: &dyn Target, desired: &Desired, opts: PlanOptions) -> Resul
             undo: vec![undo],
             warning: None,
         });
+    }
+
+    // ---- dark mode
+    if let Some(want) = &desired.dark_mode {
+        match target.night_mode() {
+            Ok(cur) if &cur == want => {}
+            Ok(cur) => plan.changes.push(Change {
+                kind: Kind::Display,
+                subject: "dark mode".into(),
+                from: night_mode_label(&cur).into(),
+                to: night_mode_label(want).into(),
+                actions: vec![Action::SetNightMode { mode: want.clone() }],
+                undo: vec![Action::SetNightMode { mode: cur }],
+                warning: None,
+            }),
+            Err(e) => plan.blockers.push(format!("{e:#}")),
+        }
+    }
+
+    // ---- battery optimization
+    if !desired.battery.is_empty() {
+        let whitelist = target.power_whitelist()?;
+        let label = |u: bool| if u { "unrestricted" } else { "optimized" };
+        for (pkg, &want) in &desired.battery {
+            let new = will_install.contains(pkg);
+            if !new && !will_exist.contains(pkg) {
+                plan.notes.push(format!(
+                    "battery optimization for {pkg}: not installed, skipped"
+                ));
+                continue;
+            }
+            let cur = !new && whitelist.contains(pkg);
+            if cur == want {
+                continue;
+            }
+            if !want && whitelist.system.contains(pkg) {
+                plan.notes.push(format!(
+                    "{pkg} is exempted from battery optimization by the system;                      it can't be optimized over adb, skipped"
+                ));
+                continue;
+            }
+            let (on, off) = (
+                Action::BatteryUnrestrict {
+                    package: pkg.clone(),
+                },
+                Action::BatteryOptimize {
+                    package: pkg.clone(),
+                },
+            );
+            let (act, undo) = if want { (on, off) } else { (off, on) };
+            plan.changes.push(Change {
+                kind: Kind::Battery,
+                subject: pkg.clone(),
+                from: if new { "(new install)" } else { label(cur) }.into(),
+                to: label(want).into(),
+                actions: vec![act],
+                // Uninstalling a fresh install drops its exemption too.
+                undo: if new { vec![] } else { vec![undo] },
+                warning: None,
+            });
+        }
     }
 
     Ok(plan)

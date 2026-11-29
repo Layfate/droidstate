@@ -1,7 +1,7 @@
 //! `droidstate capture`: write a profile that describes a device as it is.
 //! Applying the result to the same device is a no-op by construction.
 
-use crate::android::{Namespace, Target, role_alias};
+use crate::android::{Namespace, Target, night_mode_label, role_alias};
 use anyhow::Result;
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -157,6 +157,33 @@ pub fn capture(target: &dyn Target, opts: &Options) -> Result<String> {
         for (alias, pkg) in roles {
             let _ = writeln!(out, "{} = {}", key(alias), toml_str(&pkg));
         }
+        let _ = writeln!(out);
     }
-    Ok(out)
+
+    // Older Androids have modes a profile can't ask for (e.g. "custom").
+    if let Ok(mode) = target.night_mode()
+        && crate::config::dark_mode_value(&toml::Value::String(night_mode_label(&mode).into()))
+            .is_ok()
+    {
+        let _ = writeln!(out, "[display]");
+        let _ = writeln!(out, "dark_mode = {}", toml_str(night_mode_label(&mode)));
+        let _ = writeln!(out);
+    }
+
+    // Only the user's exemptions: the system's can't be changed anyway.
+    if let Ok(w) = target.power_whitelist() {
+        let user: Vec<&String> = w
+            .user
+            .iter()
+            .filter(|p| inv.installed.contains(*p))
+            .collect();
+        if !user.is_empty() {
+            let _ = writeln!(out, "[battery]");
+            list(&mut out, "unrestricted", &user);
+            let _ = writeln!(out);
+        }
+    }
+    Ok(out.trim_end().to_string()
+        + "
+")
 }
