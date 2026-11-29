@@ -5,7 +5,7 @@
 #   droidstate drift    exit 2 if the phone no longer matches (great after OTA updates)
 #   droidstate undo     revert the last apply
 #
-# Docs: https://github.com/Layfate/Droidstate
+# Docs: https://github.com/Layfate/droidstate
 
 # Built-in profiles to start from (`droidstate profiles` lists them all).
 # Later entries, and this file itself, override earlier ones.

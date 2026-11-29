@@ -9,14 +9,14 @@
 Describe an Android device in one TOML file and droidstate makes the device match it over ADB.<br>
 Plan it, apply it, catch drift, undo anything. **No root.**
 
-[![CI](https://github.com/Layfate/Droidstate/actions/workflows/ci.yml/badge.svg)](https://github.com/Layfate/Droidstate/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Layfate/Droidstate?color=3ddc84)](https://github.com/Layfate/Droidstate/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/Layfate/Droidstate/total?color=3ddc84)](https://github.com/Layfate/Droidstate/releases)
+[![CI](https://github.com/Layfate/droidstate/actions/workflows/ci.yml/badge.svg)](https://github.com/Layfate/droidstate/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Layfate/droidstate?color=3ddc84)](https://github.com/Layfate/droidstate/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/Layfate/droidstate/total?color=3ddc84)](https://github.com/Layfate/droidstate/releases)
 [![License](https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-blue)](#-license)
 <br>
 [![Rust](https://img.shields.io/badge/made%20with-Rust-dea584?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![Android](https://img.shields.io/badge/Android-7%2B-3ddc84?logo=android&logoColor=white)](#%EF%B8%8F-how-it-works)
-[![Platforms](https://img.shields.io/badge/runs%20on-Windows%20%7C%20macOS%20%7C%20Linux-555)](https://github.com/Layfate/Droidstate/releases/latest)
+[![Platforms](https://img.shields.io/badge/runs%20on-Windows%20%7C%20macOS%20%7C%20Linux-555)](https://github.com/Layfate/droidstate/releases/latest)
 
 [**Install**](#-install) · [**Quick start**](#-quick-start) · [**The profile**](#-the-profile) · [**Safety**](#%EF%B8%8F-safety) · [**Automation**](#-automation) · [**Roadmap**](#%EF%B8%8F-roadmap)
 
@@ -121,12 +121,12 @@ keep in git.
 ## 📥 Install
 
 **Prebuilt binaries** for Windows, macOS and Linux (x86_64 and ARM64) are on the
-[Releases](https://github.com/Layfate/Droidstate/releases/latest) page, with `SHA256SUMS.txt`.
+[Releases](https://github.com/Layfate/droidstate/releases/latest) page, with `SHA256SUMS.txt`.
 
 **From source** (Rust 1.88+):
 
 ```sh
-cargo install --git https://github.com/Layfate/Droidstate
+cargo install --git https://github.com/Layfate/droidstate
 ```
 
 You also need:
