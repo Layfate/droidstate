@@ -1,14 +1,30 @@
-<p align="center">
-  <img src="assets/logo.png" alt="droidstate logo" width="200">
-</p>
+<div align="center">
+
+<img src="assets/logo.png" alt="droidstate logo" width="180">
 
 # droidstate
 
-**Your phone's setup, as code.** Describe an Android device in one TOML file — which
-packages to remove or disable, which apps to install, settings, permissions, app-ops
-and default apps — and droidstate makes the device match it over ADB. No root.
+### Your phone's setup, as code.
 
-```
+Describe an Android device in one TOML file and droidstate makes the device match it over ADB.<br>
+Plan it, apply it, catch drift, undo anything. **No root.**
+
+[![CI](https://github.com/Layfate/Droidstate/actions/workflows/ci.yml/badge.svg)](https://github.com/Layfate/Droidstate/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Layfate/Droidstate?color=3ddc84)](https://github.com/Layfate/Droidstate/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/Layfate/Droidstate/total?color=3ddc84)](https://github.com/Layfate/Droidstate/releases)
+[![License](https://img.shields.io/badge/license-MIT%20%7C%20Apache--2.0-blue)](#-license)
+<br>
+[![Rust](https://img.shields.io/badge/made%20with-Rust-dea584?logo=rust&logoColor=white)](https://www.rust-lang.org)
+[![Android](https://img.shields.io/badge/Android-7%2B-3ddc84?logo=android&logoColor=white)](#%EF%B8%8F-how-it-works)
+[![Platforms](https://img.shields.io/badge/runs%20on-Windows%20%7C%20macOS%20%7C%20Linux-555)](https://github.com/Layfate/Droidstate/releases/latest)
+
+[**Install**](#-install) · [**Quick start**](#-quick-start) · [**The profile**](#-the-profile) · [**Safety**](#%EF%B8%8F-safety) · [**Automation**](#-automation) · [**Roadmap**](#%EF%B8%8F-roadmap)
+
+</div>
+
+---
+
+```console
 $ droidstate plan
 droidstate Pixel 8 · Android 15 (SDK 35)  37081FDJH00ABC
 profile: droidstate:fast-animations + droidstate:private-dns-quad9 + droidstate.toml
@@ -44,41 +60,82 @@ Then `droidstate apply` makes those changes, verifies the result, and saves an u
 snapshot. `droidstate drift` tells you when an OTA update or a curious relative put
 things back. `droidstate undo` reverts the last run, step by step.
 
-## Why
+## ✨ Features
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**📋 Plan before anything changes**<br>
+See every change, with the device's current value next to the new one.
+
+**🔁 Idempotent and drift-aware**<br>
+Only what differs is touched. `drift` exits `2` when an OTA or a factory reset undid your setup.
+
+**⏪ Undo for everything**<br>
+Packages, settings, permissions, app-ops, default apps, dark mode, battery. Journaled as it happens.
+
+**🧩 Composable profiles**<br>
+`extends` built-in or shared profiles; the last file to mention something wins.
+
+</td>
+<td width="50%" valign="top">
+
+**📦 Trustworthy installs**<br>
+F-Droid, local APKs (including splits) or pinned URLs. Each APK is inspected and can be pinned to its signer.
+
+**🛡️ Hard to brick**<br>
+Critical-package list, broad-glob guard, device and hardware guards, post-apply verification.
+
+**📸 Capture**<br>
+Write down a phone as it is today, then replay it on the next one.
+
+**⚡ Fast, native adb**<br>
+Speaks the adb server protocol directly. A 40-app profile plans in about a second.
+
+</td>
+</tr>
+</table>
+
+## 🤔 Why
 
 Debloat scripts and ADB one-liners are fire-and-forget: they run commands, forget what
 they did, can't tell you what changed since, and can't put your setup back on a new
 phone. droidstate keeps the *desired state* instead, the way Terraform or a Brewfile
 does:
 
-| | debloat scripts | droidstate |
-|---|---|---|
-| Shows what will change before changing it | — | `plan` |
-| Only touches what differs; safe to re-run | — | yes |
-| Notices when the device drifts (OTA, factory reset) | — | `drift` (exit code 2) |
-| Undo | sometimes, for packages | every change: packages, settings, permissions, app-ops, default apps, dark mode, battery |
-| Same setup on a new phone | re-run and hope | `apply` |
-| Shareable, composable profiles | copy-paste lists | `extends = ["droidstate:private-dns-quad9", "../family.toml"]` |
-| Guards against bricking | rarely | critical-package list, broad-glob guard, device guards |
+| | Debloat scripts | droidstate |
+|---|:---:|:---:|
+| Shows what will change before changing it | ❌ | ✅ `plan` |
+| Only touches what differs; safe to re-run | ❌ | ✅ |
+| Notices when the device drifts (OTA, factory reset) | ❌ | ✅ `drift` |
+| Undo | sometimes, for packages | ✅ every change |
+| Same setup on a new phone | re-run and hope | ✅ `apply` |
+| Shareable, composable profiles | copy-paste lists | ✅ `extends` |
+| Guards against bricking | rarely | ✅ |
 
 It complements tools like Shizuku rather than replacing them: Shizuku gives apps
 ADB-level access on the phone; droidstate is the reproducible configuration layer you
 keep in git.
 
-## Install
+## 📥 Install
 
-Download a binary for Windows, macOS or Linux from
-[Releases](https://github.com/Layfate/Droidstate/releases), or build it:
+**Prebuilt binaries** for Windows, macOS and Linux (x86_64 and ARM64) are on the
+[Releases](https://github.com/Layfate/Droidstate/releases/latest) page, with `SHA256SUMS.txt`.
+
+**From source** (Rust 1.88+):
 
 ```sh
 cargo install --git https://github.com/Layfate/Droidstate
 ```
 
-You also need Android [platform-tools](https://developer.android.com/tools/releases/platform-tools)
-(for the adb server; droidstate starts it for you if it isn't running) and USB or
-wireless debugging enabled on the phone.
+You also need:
 
-## Quick start
+- Android [platform-tools](https://developer.android.com/tools/releases/platform-tools)
+  for the adb server (droidstate starts it for you if it isn't running)
+- USB or wireless debugging enabled on the phone
+
+## 🚀 Quick start
 
 ```sh
 droidstate devices                      # is the phone visible?
@@ -92,14 +149,59 @@ droidstate undo                         # changed your mind
 
 Prefer a clean slate? `droidstate init` writes a commented starter file.
 
-Wireless debugging (Android 11+):
+<details>
+<summary><b>📶 Wireless debugging (Android 11+)</b></summary>
+
+<br>
 
 ```sh
 droidstate pair 192.168.1.20:37099 123456   # "Pair device with pairing code" screen
 droidstate connect 192.168.1.20:41235       # the port on the Wireless debugging screen
 ```
 
-## The profile
+</details>
+
+<details>
+<summary><b>⌨️ All commands</b></summary>
+
+<br>
+
+| Command | What it does |
+|---|---|
+| `plan` | Show what `apply` would change (`--json` for machines) |
+| `apply` | Make the device match the profile; shows the plan and asks first |
+| `drift` | Exit `0` in sync, `2` drifted, `1` blocked |
+| `undo` | Undo the most recent apply (`--list`, or a snapshot id) |
+| `capture` | Write a profile describing the device as it is now |
+| `validate` | Check a profile for mistakes without touching a device |
+| `init` | Write a commented starter `droidstate.toml` |
+| `profiles` | List built-in profiles, or print one |
+| `inspect` | Show what's inside APK files, including the signer to pin |
+| `devices` · `connect` · `disconnect` · `pair` | Manage USB and wireless devices |
+
+</details>
+
+## 📝 The profile
+
+One file describes the whole device. Every table is optional.
+
+| Table | Manages | Applied with |
+|---|---|---|
+| `extends` | Built-in or local parent profiles | merged in order |
+| `[device]` | Guards: manufacturer, model, SDK range, CPU ABI, hardware | checked before anything runs |
+| `[packages]` | `remove` / `disable` / `enable`, with `*` globs | `cmd package` |
+| `[install]` | Apps from F-Droid, local APKs, HTTPS URLs, or `manual` | package installer session |
+| `[settings.*]` | `global`, `secure` and `system` settings | `settings` |
+| `[permissions]` | Runtime permission grants and revokes | `pm grant` / `pm revoke` |
+| `[appops]` | App-op modes | `cmd appops` |
+| `[roles]` | Default apps: browser, dialer, SMS, home, assistant | `cmd role` |
+| `[display]` | Dark mode *(next release)* | `cmd uimode` |
+| `[battery]` | Battery optimization exemptions *(next release)* | `cmd deviceidle` |
+
+<details open>
+<summary><b>📄 Full example</b></summary>
+
+<br>
 
 ```toml
 # Start from built-in or local profiles; later ones (and this file) win.
@@ -153,26 +255,28 @@ unrestricted = ["org.thoughtcrime.securesms", "com.nextcloud.client"]  # exempt 
 optimized = ["com.example.app"]                                         # back under battery optimization
 ```
 
-**Dark mode and battery.** `dark_mode` goes through `cmd uimode night`, which applies
-immediately (writing the `ui_night_mode` setting directly often doesn't take effect
-until a reboot). `unrestricted` is Settings > Battery > *Unrestricted*: the app is left
-out of Doze and App Standby, which keeps messengers and sync apps alive. Apps the system
-image exempts can't be put back under optimization over adb, so the plan skips them with
-a note. To *restrict* an app instead, use `[appops."<pkg>"] RUN_ANY_IN_BACKGROUND = "ignore"`.
+</details>
 
-**Installs are checked before they happen.** Every APK is opened and inspected first:
-its package name must match the profile entry, its minimum SDK must fit the device, its
-native code must match one of the device's CPU ABIs (`ro.product.cpu.abilist`, which
-includes ABIs the device runs through translation), and hardware it marks as required
-must be present. With `cert`, the APK's signing certificate (read from the v3/v2
-signature block, or v1 for old APKs) must match the pin; Android then verifies that
-signature during install, so a swapped or tampered APK can't get through. Local APKs are
-checked during `plan`; downloads are checked right after they arrive, before installing.
-Only a missing hardware feature can be overridden with `--force`. When F-Droid builds an
-app once per CPU, droidstate skips builds that don't fit and takes the next one. After
-an install without a pin, `apply` prints the signer so you can paste it into the profile.
+<details>
+<summary><b>🔍 Installs are checked before they happen</b></summary>
 
-```
+<br>
+
+Every APK is opened and inspected first: its package name must match the profile entry,
+its minimum SDK must fit the device, its native code must match one of the device's CPU
+ABIs (`ro.product.cpu.abilist`, which includes ABIs the device runs through translation),
+and hardware it marks as required must be present. With `cert`, the APK's signing
+certificate (read from the v3/v2 signature block, or v1 for old APKs) must match the pin;
+Android then verifies that signature during install, so a swapped or tampered APK can't
+get through.
+
+Local APKs are checked during `plan`; downloads are checked right after they arrive,
+before installing. Only a missing hardware feature can be overridden with `--force`.
+When F-Droid builds an app once per CPU, droidstate skips builds that don't fit and takes
+the next one. After an install without a pin, `apply` prints the signer so you can paste
+it into the profile.
+
+```console
 $ droidstate inspect app-release.apk
 app-release.apk
   package     org.example.app
@@ -183,37 +287,66 @@ app-release.apk
   signer      3f1c7ffbfc802f79250bc6a7ac432361eff88ebd9bf30674e896719ac5ed1216
 ```
 
-**Removing vs disabling.** `remove` runs `pm uninstall -k --user 0`: the app disappears
-for your user but stays on the system image, so `undo`, `enable`, or a factory reset
-brings it back. `disable` freezes it in place and is the most conservative choice.
-Removing an app *you* installed deletes its APK (data is kept), so droidstate warns
-that undo can't reinstall it.
+</details>
 
-**Merging.** Files apply in order — parents from `extends` first, then the file itself —
-and for any single package, setting, permission, app-op or role the last file to
-mention it wins. In package lists an exact name always beats a glob. Within one file,
-contradictions (the same package in `remove` and `disable`, a permission both granted
-and revoked) are errors.
+<details>
+<summary><b>🗑️ Removing vs disabling</b></summary>
 
-### Built-in profiles
+<br>
 
-```
-$ droidstate profiles
-droidstate:fast-animations         Halve all system animation durations
-droidstate:no-animations           Turn system animations off entirely
-droidstate:private-dns-quad9       Encrypted DNS-over-TLS via Quad9
-droidstate:private-dns-cloudflare  Encrypted DNS-over-TLS via Cloudflare 1.1.1.1
-droidstate:private-dns-adguard     Encrypted DNS-over-TLS via AdGuard DNS
-droidstate:private-dns-mullvad     Encrypted DNS-over-TLS via Mullvad DNS
-droidstate:facebook-preinstalls    Disable OEM-preloaded Facebook services
-droidstate:google-extras           Disable optional Google consumer apps
-droidstate:samsung-extras          Disable Bixby, Game Launcher, AR Emoji, ...
-```
+`remove` runs `pm uninstall -k --user 0`: the app disappears for your user but stays on
+the system image, so `undo`, `enable`, or a factory reset brings it back. `disable`
+freezes it in place and is the most conservative choice. Removing an app *you* installed
+deletes its APK (data is kept), so droidstate warns that undo can't reinstall it.
+
+</details>
+
+<details>
+<summary><b>🌙 Dark mode and battery</b></summary>
+
+<br>
+
+`dark_mode` goes through `cmd uimode night`, which applies immediately (writing the
+`ui_night_mode` setting directly often doesn't take effect until a reboot).
+
+`unrestricted` is Settings › Battery › *Unrestricted*: the app is left out of Doze and
+App Standby, which keeps messengers and sync apps alive. Apps the system image exempts
+can't be put back under optimization over adb, so the plan skips them with a note. To
+*restrict* an app instead, use `[appops."<pkg>"] RUN_ANY_IN_BACKGROUND = "ignore"`.
+
+</details>
+
+<details>
+<summary><b>🧬 How profiles merge</b></summary>
+
+<br>
+
+Files apply in order (parents from `extends` first, then the file itself), and for any
+single package, setting, permission, app-op or role the last file to mention it wins.
+In package lists an exact name always beats a glob. Within one file, contradictions
+(the same package in `remove` and `disable`, a permission both granted and revoked) are
+errors.
+
+</details>
+
+### 📚 Built-in profiles
+
+| Profile | What it does |
+|---|---|
+| `droidstate:fast-animations` | Halve all system animation durations |
+| `droidstate:no-animations` | Turn system animations off entirely |
+| `droidstate:private-dns-quad9` | Encrypted DNS-over-TLS via Quad9 |
+| `droidstate:private-dns-cloudflare` | Encrypted DNS-over-TLS via Cloudflare 1.1.1.1 |
+| `droidstate:private-dns-adguard` | Encrypted DNS-over-TLS via AdGuard DNS |
+| `droidstate:private-dns-mullvad` | Encrypted DNS-over-TLS via Mullvad DNS |
+| `droidstate:facebook-preinstalls` | Disable OEM-preloaded Facebook services |
+| `droidstate:google-extras` | Disable optional Google consumer apps |
+| `droidstate:samsung-extras` | Disable Bixby, Game Launcher, AR Emoji, ... |
 
 Debloat profiles only ever *disable*, so they are one `undo` away. They live in
-[`profiles/`](profiles); new ones are very welcome (see Contributing).
+[`profiles/`](profiles); new ones are very welcome (see [Contributing](#-contributing)).
 
-## Safety
+## 🛡️ Safety
 
 droidstate is built to be hard to hurt yourself with:
 
@@ -238,53 +371,93 @@ droidstate is built to be hard to hurt yourself with:
 - **Hardware guards.** `[device] abi` and `features` keep a profile off devices it
   doesn't fit; `drift` exits `1` (not `0`) when a check is blocked.
 
-## Automation
+## 🤖 Automation
 
-`drift` exits `0` when in sync, `2` on drift and `1` when the check is blocked, and `plan --json` / `drift --json`
-print machine-readable plans, so droidstate slots into scripts, cron jobs and CI device
-farms:
+`plan --json` and `drift --json` print machine-readable plans, and `drift` has
+script-friendly exit codes, so droidstate slots into scripts, cron jobs and CI device farms:
 
 ```sh
 droidstate drift || droidstate apply --yes   # self-healing test device
 ```
 
-Useful environment variables: `ANDROID_SERIAL` (default device), `ADB_SERVER_SOCKET` /
-`ANDROID_ADB_SERVER_PORT` (non-default adb server), `DROIDSTATE_HOME` (where undo
-snapshots are kept; defaults to your OS's local data directory), and
-`DROIDSTATE_TRACE=1` (log every adb command with timings), and `DROIDSTATE_PARALLEL`
-(how many adb streams to read with at once; default 4, `1` to disable).
+| `drift` exit code | Meaning |
+|:---:|---|
+| `0` | Device matches the profile |
+| `2` | Device drifted |
+| `1` | Check was blocked (guard, bad profile, unreachable device) |
 
-## How it works
+<details>
+<summary><b>🔧 Environment variables</b></summary>
+
+<br>
+
+| Variable | Purpose |
+|---|---|
+| `ANDROID_SERIAL` | Default device |
+| `ADB_SERVER_SOCKET` / `ANDROID_ADB_SERVER_PORT` | Non-default adb server |
+| `DROIDSTATE_HOME` | Where undo snapshots are kept (default: your OS's local data directory) |
+| `DROIDSTATE_TRACE=1` | Log every adb command with timings |
+| `DROIDSTATE_PARALLEL` | How many adb streams to read with at once (default 4, `1` to disable) |
+
+</details>
+
+## ⚙️ How it works
 
 droidstate speaks the adb server's own socket protocol on port 5037 (the same one the
 `adb` command uses), so USB, Wi-Fi and pairing work exactly as they do for adb, without
 parsing `adb` output. Commands run over the v2 shell protocol, which keeps stdout,
-stderr and real exit codes apart. State is read with `cmd package`, `settings`,
-`dumpsys package`, `cmd appops` and `cmd role`. Each of those starts a process on the
+stderr and real exit codes apart.
+
+<details>
+<summary><b>More detail</b></summary>
+
+<br>
+
+State is read with `cmd package`, `settings`, `dumpsys package`, `cmd appops`,
+`cmd role`, `cmd uimode` and `cmd deviceidle`. Each of those starts a process on the
 phone, so reads are batched: permissions for many apps come from one
 `dumpsys package packages`, and per-item reads (app-ops, roles, settings, package
 lists) run on several adb streams at once. A 40-app profile plans in about a second
-(`DROIDSTATE_PARALLEL=1` turns the parallel reads off). The parsers are tested against real
-output captured from an Android 15 emulator, and CI runs the full
-capture → apply → drift → undo cycle on an emulator and checks that the phone ends up
-byte-for-byte where it started.
+(`DROIDSTATE_PARALLEL=1` turns the parallel reads off).
 
-Requires Android 7+ (Android 10+ for default-app roles).
+The parsers are tested against real output captured from an Android 15 emulator, and CI
+runs the full capture → apply → drift → undo cycle on an emulator and checks that the
+phone ends up byte-for-byte where it started.
 
-## Roadmap
+</details>
 
-- An on-device companion app (via Shizuku) so `apply` works without a computer
-- More state: notification channels, `device_config` flags, quick settings tiles, wallpaper
-- A community profile index with per-model debloat lists
-- Multi-device apply for families and device farms
+**Requires** Android 7+ (Android 10+ for default-app roles).
 
-## Contributing
+## 🗺️ Roadmap
 
-Issues and PRs are welcome — especially profiles for specific phones. A good profile
-disables rather than removes, comments every package with what it is, and has been
-tried on a real device. Run `cargo test` before sending a PR; `tests/e2e.sh` runs the
-full cycle against a connected emulator.
+- [x] Packages, installs, settings, permissions, app-ops and default apps
+- [x] Signed, inspected installs with signer pins and split APKs
+- [x] Dark mode and battery optimization
+- [ ] Default keyboard
+- [ ] An on-device companion app (via Shizuku) so `apply` works without a computer
+- [ ] More state: `device_config` flags, quick settings tiles, wallpaper
+- [ ] A community profile index with per-model debloat lists
+- [ ] Multi-device apply for families and device farms
 
-## License
+## 🤝 Contributing
+
+Issues and PRs are welcome, especially **profiles for specific phones**. A good profile:
+
+- disables rather than removes,
+- comments every package with what it is,
+- has been tried on a real device.
+
+Run `cargo test` before sending a PR; `tests/e2e.sh` runs the full cycle against a
+connected emulator.
+
+## 📄 License
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+
+---
+
+<div align="center">
+
+If droidstate saved your setup, consider giving it a ⭐
+
+</div>
