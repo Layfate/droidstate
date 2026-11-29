@@ -121,7 +121,8 @@ keep in git.
 ## 📥 Install
 
 **Prebuilt binaries** for Windows, macOS and Linux (x86_64 and ARM64) are on the
-[Releases](https://github.com/Layfate/droidstate/releases/latest) page, with `SHA256SUMS.txt`.
+[Releases](https://github.com/Layfate/droidstate/releases/latest) page (GitHub lists each
+file's SHA-256 next to it).
 
 **From source** (Rust 1.88+):
 
