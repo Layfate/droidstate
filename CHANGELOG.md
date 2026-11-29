@@ -1,12 +1,28 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0] - 2026-11-29
 
 ### Added
+- `droidstate compare A [B]`: what differs between two devices, two profiles, or a
+  device and a profile, side by side. Each side is a profile file, a device serial, or
+  `device`. Exits `0` when they match and `2` when they differ; `--json`, `--all`,
+  `--all-settings`.
+- `capture --portable`: no `[device]` guard, and apps are looked up on F-Droid, so the
+  capture sets up a different phone.
+- `[input] keyboard`: the default keyboard, by package (or `package/.Service`). Works for
+  a keyboard installed by the same profile; undo restores the previous one.
+- `[notifications]`: `do_not_disturb` (off / priority / alarms / silence), `access` /
+  `no_access` (notification access) and `dnd_access` / `no_dnd_access`.
 - `[display] dark_mode = "on" | "off" | "auto"`, applied with `cmd uimode night` so it
   takes effect immediately; captured and undone like everything else.
 - `[battery] unrestricted` / `optimized` package lists: exempt apps from battery
   optimization (Doze) or put them back. Apps the system exempts are skipped with a note.
+- `capture` records the keyboard and notification settings too.
+
+### Changed
+- Android TV, Google TV, Fire TV and Quest home screens (and Android TV Settings) are on
+  the critical-package list, so a glob can't remove them.
+- `capture` reads settings and default apps in parallel.
 
 ## [0.2.0] - 2026-11-29
 
