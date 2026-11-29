@@ -13,11 +13,18 @@ enable = ["com.android.chrome"]
 [install]
 "acr.browser.lightning" = "fdroid"
 "de.markusfisch.android.binaryeye" = "fdroid"
+# Local test APKs, checked against their pinned signer before install;
+# the second is a base APK plus a density split (installed in one session).
+"dev.droidstate.fixture.plain" = { apk = "../fixtures/apk/plain.apk", cert = "3f1c7ffbfc802f79250bc6a7ac432361eff88ebd9bf30674e896719ac5ed1216" }
+"dev.droidstate.fixture.split" = { apk = ["../fixtures/apk/split-base.apk", "../fixtures/apk/split-xxhdpi.apk"], cert = "3f1c7ffbfc802f79250bc6a7ac432361eff88ebd9bf30674e896719ac5ed1216" }
 
 [settings.system]
 screen_off_timeout = 120000
 
 [permissions."de.markusfisch.android.binaryeye"]
+grant = ["CAMERA"]
+
+[permissions."dev.droidstate.fixture.plain"]
 grant = ["CAMERA"]
 
 [permissions."com.android.chrome"]

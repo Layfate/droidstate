@@ -149,6 +149,10 @@ pub struct DeviceInfo {
     pub model: String,
     pub sdk: u32,
     pub release: String,
+    /// `ro.product.cpu.abilist`, best first. Includes ABIs the device can
+    /// run through translation (e.g. arm64-v8a on x86_64 emulators).
+    #[serde(default)]
+    pub abis: Vec<String>,
 }
 
 impl DeviceInfo {
@@ -161,6 +165,12 @@ impl DeviceInfo {
             model: p("ro.product.model"),
             sdk: p("ro.build.version.sdk").parse().unwrap_or(0),
             release: p("ro.build.version.release"),
+            abis: p("ro.product.cpu.abilist")
+                .split(',')
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+                .map(str::to_string)
+                .collect(),
         }
     }
 
@@ -423,8 +433,9 @@ pub fn parse_role_holders(text: &str) -> Vec<String> {
 pub enum Source {
     /// Latest suggested version from f-droid.org.
     Fdroid,
-    /// A local APK file (relative paths resolve against the profile file).
-    Apk { path: String },
+    /// Local APK files: one APK, or a base APK plus its splits (relative
+    /// paths resolve against the profile file; a folder means every .apk in it).
+    Apk { paths: Vec<String> },
     /// An APK downloaded over HTTPS, optionally pinned by SHA-256.
     Url { url: String, sha256: Option<String> },
     /// Must already be installed; droidstate never fetches it.
@@ -435,7 +446,19 @@ impl fmt::Display for Source {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Source::Fdroid => f.write_str("F-Droid"),
-            Source::Apk { path } => write!(f, "{path}"),
+            Source::Apk { paths } => {
+                let name = |p: &String| {
+                    std::path::Path::new(p)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| p.clone())
+                };
+                match paths.as_slice() {
+                    [one] => write!(f, "{}", name(one)),
+                    [first, rest @ ..] => write!(f, "{} + {} split(s)", name(first), rest.len()),
+                    [] => f.write_str("(no files)"),
+                }
+            }
             Source::Url { url, .. } => write!(f, "{url}"),
             Source::Manual => f.write_str("manual"),
         }
@@ -464,6 +487,9 @@ pub enum Action {
     InstallApk {
         package: String,
         source: Source,
+        /// Required SHA-256 of the signing certificate.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cert: Option<String>,
     },
     /// Full uninstall; only ever used to undo an install droidstate did.
     Uninstall {
@@ -559,6 +585,24 @@ impl Action {
         })
     }
 
+    /// The app this action is about, if any.
+    pub fn target_package(&self) -> Option<&str> {
+        match self {
+            Action::RemoveForUser { package }
+            | Action::RestoreForUser { package }
+            | Action::Disable { package }
+            | Action::Enable { package }
+            | Action::InstallApk { package, .. }
+            | Action::Uninstall { package }
+            | Action::Grant { package, .. }
+            | Action::Revoke { package, .. }
+            | Action::SetAppop { package, .. }
+            | Action::AddRoleHolder { package, .. }
+            | Action::RemoveRoleHolder { package, .. } => Some(package),
+            Action::PutSetting { .. } | Action::DeleteSetting { .. } => None,
+        }
+    }
+
     /// Short human description, used in snapshots and progress output.
     pub fn describe(&self) -> String {
         match self {
@@ -566,7 +610,9 @@ impl Action {
             Action::RestoreForUser { package } => format!("restore {package}"),
             Action::Disable { package } => format!("disable {package}"),
             Action::Enable { package } => format!("enable {package}"),
-            Action::InstallApk { package, source } => format!("install {package} from {source}"),
+            Action::InstallApk {
+                package, source, ..
+            } => format!("install {package} from {source}"),
             Action::Uninstall { package } => format!("uninstall {package}"),
             Action::PutSetting {
                 namespace,
@@ -632,7 +678,10 @@ pub trait Target {
     fn role_holders(&self, role: &str) -> Result<Vec<String>>;
     /// Run any action except [`Action::InstallApk`].
     fn run(&self, action: &Action) -> Result<()>;
-    fn install(&self, apk: &[u8]) -> Result<()>;
+    /// Install one APK, or a base APK plus splits (in one session).
+    fn install(&self, apks: &[Vec<u8>]) -> Result<()>;
+    /// `cmd package list features`: hardware and software features.
+    fn features(&self) -> Result<BTreeSet<String>>;
 }
 
 pub struct AdbTarget {
@@ -777,15 +826,74 @@ impl Target for AdbTarget {
         Ok(())
     }
 
-    fn install(&self, apk: &[u8]) -> Result<()> {
-        let cmd = format!("cmd package install -r --user 0 -S {}", apk.len());
-        let out = self.server.shell_with_stdin(&self.serial, &cmd, apk)?;
-        if out.stdout.trim().starts_with("Success") && out.exit_code == 0 {
-            Ok(())
-        } else {
-            bail!("install failed: {}", out.combined())
+    fn install(&self, apks: &[Vec<u8>]) -> Result<()> {
+        match apks {
+            [] => bail!("nothing to install"),
+            [apk] => {
+                let cmd = format!("cmd package install -r --user 0 -S {}", apk.len());
+                let out = self.server.shell_with_stdin(&self.serial, &cmd, apk)?;
+                if out.stdout.trim().starts_with("Success") && out.exit_code == 0 {
+                    Ok(())
+                } else {
+                    bail!("install failed: {}", out.combined())
+                }
+            }
+            many => self.install_session(many),
         }
     }
+
+    fn features(&self) -> Result<BTreeSet<String>> {
+        let text = self.read("cmd package list features")?;
+        Ok(parse_features(&text))
+    }
+}
+
+impl AdbTarget {
+    /// Split APKs go through a package-installer session: create, stream
+    /// each APK in, commit. Any failure abandons the session so nothing is
+    /// half-installed.
+    fn install_session(&self, apks: &[Vec<u8>]) -> Result<()> {
+        let total: usize = apks.iter().map(Vec::len).sum();
+        let out = self.shell(&format!(
+            "cmd package install-create -r --user 0 -S {total}"
+        ))?;
+        let sid = parse_session_id(&out.stdout)
+            .with_context(|| format!("could not create install session: {}", out.combined()))?;
+        let result = (|| -> Result<()> {
+            for (i, apk) in apks.iter().enumerate() {
+                let cmd = format!("cmd package install-write -S {} {sid} {i}.apk -", apk.len());
+                let out = self.server.shell_with_stdin(&self.serial, &cmd, apk)?;
+                if let Some(err) = output_failed(&out) {
+                    bail!("streaming APK {} of {}: {err}", i + 1, apks.len());
+                }
+            }
+            let out = self.shell(&format!("cmd package install-commit {sid}"))?;
+            if !out.stdout.contains("Success") || out.exit_code != 0 {
+                bail!("install failed: {}", out.combined());
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = self.shell(&format!("cmd package install-abandon {sid}"));
+        }
+        result
+    }
+}
+
+/// `Success: created install session [1234]`
+pub fn parse_session_id(text: &str) -> Option<u32> {
+    let start = text.find('[')? + 1;
+    let end = start + text[start..].find(']')?;
+    text[start..end].trim().parse().ok()
+}
+
+/// `feature:android.hardware.nfc` lines (some include `=version`).
+pub fn parse_features(text: &str) -> BTreeSet<String> {
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix("feature:"))
+        .map(|f| f.split('=').next().unwrap_or(f).trim().to_string())
+        .filter(|f| !f.is_empty())
+        .collect()
 }
 
 #[cfg(test)]
@@ -880,6 +988,37 @@ mod tests {
         // Install-time permissions are granted at install.
         assert!(p.is_granted("android.permission.INTERNET"));
         assert!(parse_dumpsys_permissions(text, "com.not.there").is_none());
+    }
+
+    #[test]
+    fn session_and_feature_parsing() {
+        assert_eq!(
+            parse_session_id(
+                "Success: created install session [1234]
+"
+            ),
+            Some(1234)
+        );
+        assert_eq!(parse_session_id("Failure"), None);
+        let f = parse_features(
+            "feature:reqGlEsVersion=0x30002
+feature:android.hardware.camera
+feature:android.hardware.vulkan.level=1
+",
+        );
+        assert!(f.contains("android.hardware.camera"));
+        assert!(f.contains("android.hardware.vulkan.level"));
+        assert!(f.contains("reqGlEsVersion"));
+    }
+
+    #[test]
+    fn device_abis_from_getprop() {
+        let props = parse_getprop(
+            "[ro.product.cpu.abilist]: [x86_64,arm64-v8a]
+",
+        );
+        let info = DeviceInfo::from_getprop("e", &props);
+        assert_eq!(info.abis, vec!["x86_64", "arm64-v8a"]);
     }
 
     #[test]

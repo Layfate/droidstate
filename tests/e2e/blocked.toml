@@ -1,0 +1,10 @@
+# Every install here must be refused at plan time, before the device is touched.
+[install]
+# Native code only for riscv64, plus a hard NFC requirement.
+"dev.droidstate.fixture.native" = { apk = "../fixtures/apk/native-riscv64.apk" }
+# minSdkVersion 99.
+"dev.droidstate.fixture.future" = { apk = "../fixtures/apk/future.apk" }
+# The APK is really dev.droidstate.fixture.plain.
+"com.example.bank" = { apk = "../fixtures/apk/plain.apk" }
+# Right package, wrong signer pin.
+"dev.droidstate.fixture.plain" = { apk = "../fixtures/apk/plain.apk", cert = "0000000000000000000000000000000000000000000000000000000000000000" }

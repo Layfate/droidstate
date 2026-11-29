@@ -6,7 +6,7 @@ use crate::android::{
     Action, DeviceInfo, Namespace, PkgState, Source, Target, glob_match, role_alias,
 };
 use crate::config::{Desired, SettingWant, WantPkg, same_setting};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -303,6 +303,41 @@ pub fn build(target: &dyn Target, desired: &Desired, opts: PlanOptions) -> Resul
             ),
         );
     }
+    if !g.abi.is_empty() && !g.abi.iter().any(|a| device.abis.contains(a)) {
+        block(
+            &mut plan,
+            format!(
+                "profile needs a {} device, this one runs {}",
+                g.abi.join(" or "),
+                if device.abis.is_empty() {
+                    "an unknown CPU".to_string()
+                } else {
+                    device.abis.join(", ")
+                }
+            ),
+        );
+    }
+    // Hardware features are read once, and only if something needs them.
+    let mut features: Option<BTreeSet<String>> = None;
+    if !g.features.is_empty() {
+        let have = target.features()?;
+        let missing: Vec<&str> = g
+            .features
+            .iter()
+            .filter(|f| !have.contains(*f))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            block(
+                &mut plan,
+                format!(
+                    "profile needs {}, which this device lacks",
+                    missing.join(", ")
+                ),
+            );
+        }
+        features = Some(have);
+    }
 
     let inv = target.packages()?;
     let mut will_install: BTreeSet<String> = BTreeSet::new();
@@ -335,26 +370,74 @@ pub fn build(target: &dyn Target, desired: &Desired, opts: PlanOptions) -> Resul
                     ));
                     continue;
                 }
+                let mut to = format!("installed from {}", ins.source);
                 let source = match &ins.source {
-                    Source::Apk { path } => {
-                        let full = ins.base_dir.join(path);
-                        if !full.is_file() {
-                            plan.blockers
-                                .push(format!("{pkg}: APK file {} not found", full.display()));
+                    // Local APKs are checked now, so `plan` shows problems
+                    // before anything touches the device.
+                    Source::Apk { paths } => {
+                        let full: Vec<String> = paths
+                            .iter()
+                            .map(|p| ins.base_dir.join(p).display().to_string())
+                            .collect();
+                        let checked = (|| -> Result<(Vec<String>, Vec<crate::apk::ApkInfo>)> {
+                            let files = crate::fetch::local_apk_files(&full)?;
+                            let infos = files
+                                .iter()
+                                .map(|f| {
+                                    let bytes = std::fs::read(f)
+                                        .with_context(|| format!("APK file {f} not found"))?;
+                                    crate::apk::inspect(&bytes).with_context(|| f.clone())
+                                })
+                                .collect::<Result<Vec<_>>>()?;
+                            Ok((files, infos))
+                        })();
+                        let (files, infos) = match checked {
+                            Ok(v) => v,
+                            Err(e) => {
+                                plan.blockers.push(format!("{pkg}: {e:#}"));
+                                continue;
+                            }
+                        };
+                        if features.is_none()
+                            && infos.iter().any(|i| !i.required_features.is_empty())
+                        {
+                            features = Some(target.features()?);
+                        }
+                        let problems = crate::fetch::problems_for(
+                            &infos,
+                            pkg,
+                            ins.cert.as_deref(),
+                            &device,
+                            features.as_ref(),
+                            opts.force,
+                        );
+                        if !problems.is_empty() {
+                            for p in problems {
+                                plan.blockers.push(format!("{pkg}: {}", p.message()));
+                            }
                             continue;
                         }
-                        Source::Apk {
-                            path: full.display().to_string(),
+                        if let Some(v) = infos
+                            .iter()
+                            .find(|i| i.split.is_none())
+                            .and_then(|i| i.version_name.clone())
+                        {
+                            to = format!("{to} ({v})");
                         }
+                        Source::Apk { paths: files }
                     }
                     s => s.clone(),
                 };
+                if ins.cert.is_some() {
+                    to.push_str(", signer pinned");
+                }
                 plan.changes.push(change(
                     "absent",
-                    format!("installed from {}", ins.source),
+                    to,
                     vec![Action::InstallApk {
                         package: pkg.clone(),
                         source,
+                        cert: ins.cert.clone(),
                     }],
                     vec![Action::Uninstall {
                         package: pkg.clone(),

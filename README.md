@@ -101,11 +101,13 @@ droidstate connect 192.168.1.20:41235       # the port on the Wireless debugging
 # Start from built-in or local profiles; later ones (and this file) win.
 extends = ["droidstate:fast-animations", "droidstate:private-dns-quad9"]
 
-# Optional: refuse to apply this file to the wrong phone.
+# Optional: refuse to apply this file to an incompatible device.
 [device]
 manufacturer = "Google"
 model = ["Pixel 8", "Pixel 8 Pro"]
 min_sdk = 30
+abi = ["arm64-v8a"]                     # device must run one of these CPU ABIs
+features = ["android.hardware.nfc"]     # device must have all of these
 
 [packages]
 remove  = ["com.facebook.appmanager", "com.samsung.android.bixby.*"]  # hidden for your user
@@ -115,8 +117,11 @@ enable  = ["com.samsung.android.bixby.wakeup"]                         # exact n
 [install]
 "org.fossify.gallery" = "fdroid"                                       # latest from f-droid.org
 "com.example.app"     = { apk = "apps/example.apk" }                   # local file
+"com.example.split"   = { apk = ["apps/base.apk", "apps/split_config.arm64_v8a.apk"] }  # or a folder
 "com.example.other"   = { url = "https://example.com/x.apk", sha256 = "9f86d0…" }
 "com.whatsapp"        = "manual"                                       # must be present; never fetched
+# Pin the signing certificate on any source (`droidstate inspect app.apk` prints it):
+"acr.browser.lightning" = { fdroid = true, cert = "fe63eb794a51ef486d2ab633ed87628c8f7df656fca2d97cb2182610a38aca3b" }
 
 [settings.global]
 private_dns_mode = "hostname"
@@ -135,6 +140,29 @@ RUN_IN_BACKGROUND = "ignore"            # allow | ignore | deny | default | fore
 
 [roles]
 browser = "org.mozilla.fennec_fdroid"   # browser | dialer | sms | home | assistant | full role id
+```
+
+**Installs are checked before they happen.** Every APK is opened and inspected first:
+its package name must match the profile entry, its minimum SDK must fit the device, its
+native code must match one of the device's CPU ABIs (`ro.product.cpu.abilist`, which
+includes ABIs the device runs through translation), and hardware it marks as required
+must be present. With `cert`, the APK's signing certificate (read from the v3/v2
+signature block, or v1 for old APKs) must match the pin; Android then verifies that
+signature during install, so a swapped or tampered APK can't get through. Local APKs are
+checked during `plan`; downloads are checked right after they arrive, before installing.
+Only a missing hardware feature can be overridden with `--force`. When F-Droid builds an
+app once per CPU, droidstate skips builds that don't fit and takes the next one. After
+an install without a pin, `apply` prints the signer so you can paste it into the profile.
+
+```
+$ droidstate inspect app-release.apk
+app-release.apk
+  package     org.example.app
+  version     2.4.1 (code 2041)
+  sdk         min 26, target 35
+  abis        arm64-v8a, x86_64
+  requires    android.hardware.camera
+  signer      3f1c7ffbfc802f79250bc6a7ac432361eff88ebd9bf30674e896719ac5ed1216
 ```
 
 **Removing vs disabling.** `remove` runs `pm uninstall -k --user 0`: the app disappears
@@ -187,10 +215,14 @@ droidstate is built to be hard to hurt yourself with:
 - **Shared profiles can't run commands.** Every package, setting, permission and op name
   is validated against a strict character set and shell-quoted; APK URLs must be
   `https://` and can be pinned by SHA-256.
+- **Installs can't be swapped.** Package name, SDK, CPU and hardware are checked before
+  install, and a `cert` pin ties each app to its signer.
+- **Hardware guards.** `[device] abi` and `features` keep a profile off devices it
+  doesn't fit; `drift` exits `1` (not `0`) when a check is blocked.
 
 ## Automation
 
-`drift` exits `0` when in sync and `2` on drift, and `plan --json` / `drift --json`
+`drift` exits `0` when in sync, `2` on drift and `1` when the check is blocked, and `plan --json` / `drift --json`
 print machine-readable plans, so droidstate slots into scripts, cron jobs and CI device
 farms:
 

@@ -5,7 +5,7 @@
 use crate::android::{
     Action, DeviceInfo, Namespace, PackageInventory, PkgPermissions, Source, Target,
 };
-use crate::fetch::Installer;
+use crate::fetch::{Installed, Installer};
 use anyhow::{Result, bail};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -91,6 +91,7 @@ impl FakeDevice {
                 model: "SM-TEST".into(),
                 sdk: 35,
                 release: "15".into(),
+                abis: vec!["x86_64".into(), "arm64-v8a".into()],
             },
             state: RefCell::new(s),
             log: RefCell::new(Vec::new()),
@@ -258,7 +259,15 @@ impl Target for FakeDevice {
 
     /// The fake "APK" is just the package name, plus requested permissions
     /// after a newline.
-    fn install(&self, apk: &[u8]) -> Result<()> {
+    fn features(&self) -> Result<BTreeSet<String>> {
+        Ok(["android.hardware.camera", "android.hardware.wifi"]
+            .into_iter()
+            .map(String::from)
+            .collect())
+    }
+
+    fn install(&self, apks: &[Vec<u8>]) -> Result<()> {
+        let apk = apks.first().map(Vec::as_slice).unwrap_or_default();
         let text = String::from_utf8_lossy(apk).into_owned();
         let mut lines = text.lines();
         let pkg = lines.next().unwrap_or_default().to_string();
@@ -278,13 +287,23 @@ impl Target for FakeDevice {
 pub struct FakeInstaller;
 
 impl Installer for FakeInstaller {
-    fn install(&self, target: &dyn Target, package: &str, source: &Source) -> Result<String> {
+    fn install(
+        &self,
+        target: &dyn Target,
+        package: &str,
+        source: &Source,
+        cert: Option<&str>,
+    ) -> Result<Installed> {
         if *source == Source::Manual {
             bail!("manual");
         }
         let apk = format!("{package}\nandroid.permission.READ_MEDIA_IMAGES");
-        target.install(apk.as_bytes())?;
-        Ok("fake".into())
+        target.install(&[apk.into_bytes()])?;
+        Ok(Installed {
+            summary: "fake".into(),
+            signer: Some("ab".repeat(32)),
+            pinned: cert.is_some(),
+        })
     }
 }
 
@@ -544,6 +563,171 @@ mod tests {
         assert_eq!(p.changes.len(), 1);
         assert!(p.changes[0].warning.as_deref().unwrap().contains("undo"));
         assert!(p.changes[0].undo.is_empty());
+    }
+
+    fn fixture_dir() -> String {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/apk")
+            .display()
+            .to_string()
+            .replace('\\', "/")
+    }
+
+    #[test]
+    fn local_apks_are_checked_at_plan_time() {
+        let dev = FakeDevice::new();
+        let dir = fixture_dir();
+        let cert = "3f1c7ffbfc802f79250bc6a7ac432361eff88ebd9bf30674e896719ac5ed1216";
+        let d = desired(&format!(
+            r#"[install]
+            "dev.droidstate.fixture.plain" = {{ apk = "{dir}/plain.apk", cert = "{cert}" }}
+            "dev.droidstate.fixture.native" = {{ apk = "{dir}/native-riscv64.apk" }}
+            "dev.droidstate.fixture.future" = {{ apk = "{dir}/future.apk" }}
+            "com.bank.app" = {{ apk = "{dir}/plain.apk" }}
+            "dev.droidstate.fixture.split" = {{ apk = ["{dir}/split-base.apk", "{dir}/split-xxhdpi.apk"], cert = "{cert}" }}
+            "dev.droidstate.fixture.missing" = {{ apk = "{dir}/nope.apk" }}
+            "#
+        ));
+        let p = plan::build(&dev, &d, PlanOptions::default()).unwrap();
+        let ok: Vec<(&str, &str)> = p
+            .changes
+            .iter()
+            .map(|c| (c.subject.as_str(), c.to.as_str()))
+            .collect();
+        assert_eq!(
+            ok,
+            vec![
+                (
+                    "dev.droidstate.fixture.plain",
+                    "installed from plain.apk (1.2.3), signer pinned"
+                ),
+                (
+                    "dev.droidstate.fixture.split",
+                    "installed from split-base.apk + 1 split(s) (1.2.3), signer pinned"
+                ),
+            ]
+        );
+        let b = p.blockers.join("\n");
+        assert!(
+            b.contains("com.bank.app: the APK is `dev.droidstate.fixture.plain`"),
+            "{b}"
+        );
+        assert!(
+            b.contains("fixture.native: native code is only for riscv64"),
+            "{b}"
+        );
+        assert!(
+            b.contains("fixture.native: requires android.hardware.nfc"),
+            "{b}"
+        );
+        assert!(b.contains("fixture.future: needs Android SDK 99+"), "{b}");
+        assert!(b.contains("fixture.missing:"), "{b}");
+        assert_eq!(p.blockers.len(), 5, "{b}");
+
+        // --force overrides the missing NFC, but never the CPU, SDK or name.
+        let forced = plan::build(&dev, &d, PlanOptions { force: true }).unwrap();
+        let fb = forced.blockers.join("\n");
+        assert!(!fb.contains("nfc"), "{fb}");
+        assert!(fb.contains("riscv64") && fb.contains("SDK 99") && fb.contains("com.bank.app"));
+
+        // A wrong pin blocks, and --force doesn't help.
+        let bad_pin = desired(&format!(
+            r#"[install]
+            "dev.droidstate.fixture.plain" = {{ apk = "{dir}/plain.apk", cert = "{}" }}"#,
+            "0".repeat(64)
+        ));
+        let p = plan::build(&dev, &bad_pin, PlanOptions { force: true }).unwrap();
+        assert!(p.changes.is_empty());
+        assert!(
+            p.blockers[0].contains("but the profile pins"),
+            "{:?}",
+            p.blockers
+        );
+    }
+
+    #[test]
+    fn hardware_guards() {
+        let dev = FakeDevice::new();
+        let ok = desired(
+            r#"[device]
+            abi = ["arm64-v8a"]
+            features = ["android.hardware.camera"]"#,
+        );
+        assert!(
+            plan::build(&dev, &ok, PlanOptions::default())
+                .unwrap()
+                .blockers
+                .is_empty()
+        );
+        let bad = desired(
+            r#"[device]
+            abi = ["riscv64"]
+            features = ["android.hardware.nfc", "android.hardware.camera"]"#,
+        );
+        let p = plan::build(&dev, &bad, PlanOptions::default()).unwrap();
+        assert_eq!(p.blockers.len(), 2, "{:?}", p.blockers);
+        assert!(p.blockers[0].contains("riscv64 device, this one runs x86_64, arm64-v8a"));
+        assert!(p.blockers[1].contains("android.hardware.nfc"));
+        assert!(!p.blockers[1].contains("camera"));
+    }
+
+    #[test]
+    fn installs_report_unpinned_signers() {
+        let dev = FakeDevice::new();
+        let d = desired(
+            r#"[install]
+            "org.fossify.gallery" = "fdroid"
+            "org.pinned.app" = { fdroid = true, cert = "abababababababababababababababababababababababababababababababab" }"#,
+        );
+        let p = plan::build(&dev, &d, PlanOptions::default()).unwrap();
+        let mut snap = Store::at("unused").create(&dev.info, "t").unwrap();
+        let r = apply::apply(&dev, &FakeInstaller, &p, None, &mut snap, |_| {}).unwrap();
+        assert_eq!(
+            r.unpinned,
+            vec![("org.fossify.gallery".to_string(), "ab".repeat(32))]
+        );
+    }
+
+    #[test]
+    fn changes_for_a_failed_install_are_skipped() {
+        struct Broken;
+        impl Installer for Broken {
+            fn install(
+                &self,
+                _: &dyn Target,
+                _: &str,
+                _: &Source,
+                _: Option<&str>,
+            ) -> Result<Installed> {
+                bail!("Peer disconnected")
+            }
+        }
+        let dev = FakeDevice::new();
+        let d = desired(
+            r#"[install]
+            "org.fossify.gallery" = "fdroid"
+            [permissions."org.fossify.gallery"]
+            grant = ["READ_MEDIA_IMAGES"]
+            [roles]
+            browser = "org.fossify.gallery"
+            [settings.global]
+            window_animation_scale = 0.5"#,
+        );
+        let p = plan::build(&dev, &d, PlanOptions::default()).unwrap();
+        let mut snap = Store::at("unused").create(&dev.info, "t").unwrap();
+        let ran_before = dev.log.borrow().len();
+        let r = apply::apply(&dev, &Broken, &p, None, &mut snap, |_| {}).unwrap();
+        assert_eq!(r.applied, 1, "only the setting applies");
+        assert_eq!(r.failed.len(), 3, "{:?}", r.failed);
+        assert_eq!(r.failed[0].1, "Peer disconnected");
+        assert!(
+            r.failed[1]
+                .1
+                .contains("skipped: installing org.fossify.gallery failed")
+        );
+        assert!(r.failed[2].1.contains("skipped"));
+        // Nothing was even attempted for the skipped changes.
+        assert_eq!(dev.log.borrow().len(), ran_before + 1);
     }
 
     #[test]

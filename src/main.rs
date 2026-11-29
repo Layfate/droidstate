@@ -59,7 +59,7 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
-    /// Exit 0 if the device matches the profile, 2 if it drifted.
+    /// Exit 0 if the device matches the profile, 2 if it drifted, 1 if the check was blocked.
     Drift {
         #[arg(long)]
         json: bool,
@@ -99,6 +99,12 @@ enum Cmd {
     },
     /// List built-in profiles, or print one.
     Profiles { name: Option<String> },
+    /// Show what's inside APK files: package, versions, SDK range, CPU
+    /// architectures, required hardware and the signer to pin.
+    Inspect {
+        #[arg(required = true)]
+        apks: Vec<PathBuf>,
+    },
     /// List attached devices.
     Devices,
     /// Connect to a device over wireless debugging (`ip:port`).
@@ -184,29 +190,39 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     );
                 }
             }
-            Ok(ExitCode::SUCCESS)
+            Ok(if plan.blockers.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
         }
 
         Cmd::Drift { json } => {
             let desired = load_profile(&cli.file)?;
             let target = connect(serial)?;
             let plan = plan::build(&target, &desired, PlanOptions::default())?;
+            // 0 = in sync, 2 = drift, 1 = couldn't fully check (blocked).
+            let code = if !plan.blockers.is_empty() {
+                1
+            } else if plan.is_clean() {
+                0
+            } else {
+                2
+            };
             if json {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
-            } else if plan.is_clean() {
+            } else if code == 0 {
                 anstream::println!(
                     "{}",
                     paint(GREEN, "In sync: the device matches the profile.")
                 );
             } else {
                 anstream::print!("{}", render::plan_text(&plan, &desired.sources));
-                anstream::println!("{}", paint(YELLOW, "Drift detected."));
+                if code == 2 {
+                    anstream::println!("{}", paint(YELLOW, "Drift detected."));
+                }
             }
-            Ok(if plan.is_clean() {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::from(2)
-            })
+            Ok(ExitCode::from(code))
         }
 
         Cmd::Apply { yes, force } => {
@@ -229,7 +245,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             anstream::println!();
             let report = apply::apply(
                 &target,
-                &NetInstaller::new(),
+                &NetInstaller::new().force(force),
                 &plan,
                 Some(&store),
                 &mut snap,
@@ -243,13 +259,16 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     }
                     Event::Start { .. } => {}
                     Event::Done { change, detail } => {
-                        let d = detail.map(|d| format!(" ({d})")).unwrap_or_default();
+                        // Installs report what actually happened instead.
+                        let what = match detail {
+                            Some(d) => format!("installed {d}"),
+                            None => format!("-> {}", change.to),
+                        };
                         anstream::println!(
-                            "  {} {} {}{}",
+                            "  {} {} {}",
                             paint(GREEN, "✓"),
                             change.subject,
-                            paint(DIM, &format!("-> {}", change.to)),
-                            paint(DIM, &d)
+                            paint(DIM, &what)
                         );
                     }
                     Event::Failed { change, error } => {
@@ -273,6 +292,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
                         )
                     )
                 );
+            }
+            if !report.unpinned.is_empty() {
+                anstream::println!(
+                    "\n{}",
+                    paint(
+                        DIM,
+                        "Pin these signers so a future install can't be swapped for someone else's APK:"
+                    )
+                );
+                for (pkg, signer) in &report.unpinned {
+                    anstream::println!("    {}  cert = \"{signer}\"", paint(BOLD, pkg));
+                }
             }
             // Verify: read the device again and see what didn't stick.
             let after = plan::build(&target, &desired, PlanOptions { force })?;
@@ -458,6 +489,72 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 "Wrote {}. Edit it, then run `droidstate plan`.",
                 cli.file.display()
             );
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Cmd::Inspect { apks } => {
+            for path in &apks {
+                let bytes = std::fs::read(path)
+                    .with_context(|| format!("cannot read {}", path.display()))?;
+                let i =
+                    droidstate::apk::inspect(&bytes).with_context(|| path.display().to_string())?;
+                let row = |k: &str, v: String| {
+                    anstream::println!("  {}  {v}", paint(DIM, &format!("{k:<10}")));
+                };
+                anstream::println!("{}", paint(BOLD, &path.display().to_string()));
+                row("package", i.package.clone());
+                if let Some(split) = &i.split {
+                    row("split", split.clone());
+                }
+                row(
+                    "version",
+                    format!(
+                        "{} (code {})",
+                        i.version_name.as_deref().unwrap_or("?"),
+                        i.version_code.map(|c| c.to_string()).unwrap_or("?".into())
+                    ),
+                );
+                row(
+                    "sdk",
+                    format!(
+                        "min {}{}",
+                        i.min_sdk,
+                        i.target_sdk
+                            .map(|t| format!(", target {t}"))
+                            .unwrap_or_default()
+                    ),
+                );
+                row(
+                    "abis",
+                    if i.abis.is_empty() {
+                        "none (runs on any CPU)".into()
+                    } else {
+                        i.abis.iter().cloned().collect::<Vec<_>>().join(", ")
+                    },
+                );
+                if !i.required_features.is_empty() {
+                    row(
+                        "requires",
+                        i.required_features
+                            .iter()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    );
+                }
+                match i.primary_signer() {
+                    Some(s) => row("signer", s.to_string()),
+                    None => row("signer", paint(YELLOW, "unsigned")),
+                }
+                if let Some(s) = i.primary_signer().filter(|_| i.split.is_none()) {
+                    anstream::println!(
+                        "\n  {}\n  \"{}\" = {{ apk = \"{}\", cert = \"{s}\" }}\n",
+                        paint(DIM, "profile line:"),
+                        i.package,
+                        path.display().to_string().replace('\\', "/")
+                    );
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
 

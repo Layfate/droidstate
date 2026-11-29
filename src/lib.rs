@@ -6,6 +6,7 @@
 
 pub mod adb;
 pub mod android;
+pub mod apk;
 pub mod apply;
 pub mod capture;
 pub mod config;

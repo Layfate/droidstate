@@ -86,6 +86,20 @@ pub fn plan_text(plan: &Plan, sources: &[String]) -> String {
 }
 
 pub fn summary(plan: &Plan) -> String {
+    if !plan.blockers.is_empty() {
+        let n = plan.blockers.len();
+        return format!(
+            "{} {n} problem{} must be fixed before anything is applied{}.
+",
+            paint(RED.bold(), "Blocked:"),
+            if n == 1 { "" } else { "s" },
+            if plan.changes.is_empty() {
+                String::new()
+            } else {
+                format!(" ({} other change(s) waiting)", plan.changes.len())
+            }
+        );
+    }
     if plan.changes.is_empty() {
         return format!(
             "{}\n",

@@ -8,7 +8,16 @@ DS="${DS:-target/debug/droidstate}"
 PROFILE="$(dirname "$0")/e2e/droidstate.toml"
 WORK="$(mktemp -d)"
 export DROIDSTATE_HOME="$WORK/home"
-trap 'rm -rf "$WORK"' EXIT
+cleanup() {
+  code=$?
+  if [ "$code" -ne 0 ]; then
+    # Leave the device as we found it even when a step failed.
+    echo "e2e failed (exit $code); undoing whatever was applied" >&2
+    for _ in 1 2 3; do "$DS" undo --yes >/dev/null 2>&1 || true; done
+  fi
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
 
 step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 
@@ -33,6 +42,23 @@ done
 step "capture baseline"
 "$DS" -f "$WORK/before.toml" drift
 
+step "incompatible or mis-signed APKs are refused at plan time"
+BLOCKED="$(dirname "$0")/e2e/blocked.toml"
+set +e
+out="$("$DS" -f "$BLOCKED" plan 2>&1)"; code=$?
+set -e
+echo "$out"
+[ "$code" -eq 1 ] || { echo "expected exit 1 from a blocked plan, got $code" >&2; exit 1; }
+for want in "only for riscv64" "android.hardware.nfc" "SDK 99" "com.example.bank" "but the profile pins"; do
+  grep -q "$want" <<<"$out" || { echo "blocked plan should mention: $want" >&2; exit 1; }
+done
+if "$DS" -f "$BLOCKED" apply --yes; then echo "blocked apply must fail" >&2; exit 1; fi
+for pkg in dev.droidstate.fixture.native dev.droidstate.fixture.future com.example.bank; do
+  if adb shell cmd package list packages "$pkg" | grep -q .; then
+    echo "$pkg must not have been installed" >&2; exit 1
+  fi
+done
+
 step "plan"
 "$DS" -f "$PROFILE" plan
 
@@ -41,6 +67,10 @@ step "apply"
 
 step "drift after apply (must be in sync)"
 "$DS" -f "$PROFILE" drift
+
+step "split APK went in as one package with both parts"
+adb shell pm path dev.droidstate.fixture.split | tee "$WORK/split.txt"
+grep -q "base.apk" "$WORK/split.txt" && grep -q "split_config.xxhdpi.apk" "$WORK/split.txt"
 
 step "drift is detected"
 adb shell settings put global window_animation_scale 1.0

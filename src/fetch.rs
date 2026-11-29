@@ -1,22 +1,171 @@
-//! Getting APKs onto the device: local files, pinned HTTPS downloads, and
-//! F-Droid.
+//! Getting APKs onto the device: local files (single or split), pinned HTTPS
+//! downloads, and F-Droid.
+//!
+//! Every APK is inspected *before* it is installed: package name, SDK range,
+//! CPU architecture, required hardware and, when pinned, the signing
+//! certificate. Nothing reaches the device unless all of that checks out.
 
-use crate::android::{Source, Target};
-use anyhow::{Context, Result, bail};
+use crate::android::{DeviceInfo, Source, Target};
+use crate::apk::{self, ApkInfo, DeviceCaps, Problem};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::collections::BTreeSet;
+use std::io::{IsTerminal, Read, Write};
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 const MAX_APK: u64 = 1024 * 1024 * 1024;
 
+/// What an install did.
+#[derive(Debug, Clone)]
+pub struct Installed {
+    pub summary: String,
+    /// SHA-256 of the signing certificate, for pinning.
+    pub signer: Option<String>,
+    /// Whether the profile pinned (and we checked) the signer.
+    pub pinned: bool,
+}
+
 /// Installs an app from its [`Source`]. A trait so tests can avoid the network.
 pub trait Installer {
-    fn install(&self, target: &dyn Target, package: &str, source: &Source) -> Result<String>;
+    fn install(
+        &self,
+        target: &dyn Target,
+        package: &str,
+        source: &Source,
+        cert: Option<&str>,
+    ) -> Result<Installed>;
+}
+
+/// Run [`apk::check`] for a device. With `force`, problems that Android
+/// itself tolerates (missing optional hardware) are dropped.
+pub fn problems_for(
+    infos: &[ApkInfo],
+    package: &str,
+    cert: Option<&str>,
+    device: &DeviceInfo,
+    features: Option<&BTreeSet<String>>,
+    force: bool,
+) -> Vec<Problem> {
+    let caps = DeviceCaps {
+        sdk: device.sdk,
+        abis: &device.abis,
+        features,
+    };
+    apk::check(infos, package, cert, &caps)
+        .into_iter()
+        .filter(|p| !(force && p.overridable()))
+        .collect()
+}
+
+fn describe(problems: &[Problem]) -> String {
+    problems
+        .iter()
+        .map(Problem::message)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Inspect APK bytes and check them against the device; returns the parsed
+/// APKs, or an error naming every problem.
+pub fn preflight(
+    target: &dyn Target,
+    package: &str,
+    apks: &[Vec<u8>],
+    cert: Option<&str>,
+    force: bool,
+) -> Result<std::result::Result<Vec<ApkInfo>, Vec<Problem>>> {
+    let infos: Vec<ApkInfo> = apks
+        .iter()
+        .map(|b| apk::inspect(b))
+        .collect::<Result<_>>()?;
+    let device = target.info()?;
+    let features = if infos.iter().any(|i| !i.required_features.is_empty()) {
+        Some(target.features()?)
+    } else {
+        None
+    };
+    let problems = problems_for(&infos, package, cert, &device, features.as_ref(), force);
+    Ok(if problems.is_empty() {
+        Ok(infos)
+    } else {
+        Err(problems)
+    })
+}
+
+/// Expand APK paths: a folder means every `*.apk` inside it.
+pub fn local_apk_files(paths: &[String]) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for p in paths {
+        let path = Path::new(p);
+        if path.is_dir() {
+            let mut found: Vec<String> = std::fs::read_dir(path)
+                .with_context(|| format!("cannot read folder {p}"))?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|f| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("apk")))
+                .map(|f| f.display().to_string())
+                .collect();
+            found.sort();
+            if found.is_empty() {
+                bail!("folder {p} contains no .apk files");
+            }
+            out.extend(found);
+        } else {
+            out.push(p.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn read_local(paths: &[String]) -> Result<Vec<Vec<u8>>> {
+    local_apk_files(paths)?
+        .iter()
+        .map(|p| std::fs::read(p).with_context(|| format!("cannot read APK {p}")))
+        .collect()
+}
+
+/// Verify, then install. Returns what happened.
+fn verify_and_install(
+    target: &dyn Target,
+    package: &str,
+    apks: &[Vec<u8>],
+    cert: Option<&str>,
+    force: bool,
+    origin: &str,
+) -> Result<std::result::Result<Installed, Vec<Problem>>> {
+    let infos = match preflight(target, package, apks, cert, force)? {
+        Ok(i) => i,
+        Err(problems) => return Ok(Err(problems)),
+    };
+    target.install(apks)?;
+    let kb: usize = apks.iter().map(Vec::len).sum::<usize>() / 1024;
+    let base = infos
+        .iter()
+        .find(|i| i.split.is_none())
+        .unwrap_or(&infos[0]);
+    let version = base
+        .version_name
+        .clone()
+        .or(base.version_code.map(|c| c.to_string()))
+        .unwrap_or_else(|| "?".into());
+    let splits = if apks.len() > 1 {
+        format!(" + {} split(s)", apks.len() - 1)
+    } else {
+        String::new()
+    };
+    Ok(Ok(Installed {
+        summary: format!("{version}{splits} from {origin}, {kb} KB"),
+        signer: base.primary_signer().map(str::to_string),
+        pinned: cert.is_some(),
+    }))
 }
 
 pub struct NetInstaller {
     agent: ureq::Agent,
     fdroid_repo: String,
+    force: bool,
 }
 
 impl Default for NetInstaller {
@@ -46,15 +195,31 @@ impl NetInstaller {
             .user_agent(concat!("droidstate/", env!("CARGO_PKG_VERSION")))
             .timeout_connect(Some(Duration::from_secs(15)))
             .timeout_recv_response(Some(Duration::from_secs(30)))
-            .timeout_global(Some(Duration::from_secs(300)))
+            // Mirrors can be slow; progress is shown, so allow a long download
+            // rather than failing a large APK on a slow link.
+            .timeout_recv_body(Some(Duration::from_secs(30 * 60)))
             .build()
             .into();
         let fdroid_repo = std::env::var("DROIDSTATE_FDROID_REPO")
             .unwrap_or_else(|_| "https://f-droid.org".to_string());
-        Self { agent, fdroid_repo }
+        Self {
+            agent,
+            fdroid_repo,
+            force: false,
+        }
+    }
+
+    /// Install even when an APK requires hardware the device lacks.
+    pub fn force(mut self, force: bool) -> Self {
+        self.force = force;
+        self
     }
 
     fn get_bytes(&self, url: &str) -> Result<Vec<u8>> {
+        with_retry(|| self.get_bytes_once(url))
+    }
+
+    fn get_bytes_once(&self, url: &str) -> Result<Vec<u8>> {
         if crate::adb::tracing() {
             eprintln!("[net] GET {url}");
         }
@@ -63,11 +228,56 @@ impl NetInstaller {
             .get(url)
             .call()
             .with_context(|| format!("downloading {url}"))?;
-        resp.body_mut()
-            .with_config()
-            .limit(MAX_APK)
-            .read_to_vec()
-            .with_context(|| format!("downloading {url}"))
+        let total: Option<u64> = resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok());
+        if total.is_some_and(|t| t > MAX_APK) {
+            bail!("{url} is larger than {} MB", MAX_APK / 1024 / 1024);
+        }
+        let mut reader = resp.body_mut().with_config().limit(MAX_APK).reader();
+        let name = url.rsplit('/').next().unwrap_or(url);
+        let show = std::io::stderr().is_terminal() && !crate::adb::tracing();
+        let mut buf = Vec::with_capacity(total.unwrap_or(1 << 20) as usize);
+        let mut chunk = vec![0u8; 64 * 1024];
+        let mut last = Instant::now();
+        loop {
+            let n = reader
+                .read(&mut chunk)
+                .with_context(|| format!("downloading {url}"))?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if show && last.elapsed() > Duration::from_millis(250) {
+                last = Instant::now();
+                let mb = |b: u64| b as f64 / 1_048_576.0;
+                let line = match total {
+                    Some(t) => format!(
+                        "    ↓ {name}  {:.1} / {:.1} MB",
+                        mb(buf.len() as u64),
+                        mb(t)
+                    ),
+                    None => format!("    ↓ {name}  {:.1} MB", mb(buf.len() as u64)),
+                };
+                let mut err = std::io::stderr();
+                let _ = write!(err, "\r{line:<72}");
+                let _ = err.flush();
+            }
+        }
+        if show {
+            let _ = write!(std::io::stderr(), "\r{:<72}\r", "");
+        }
+        if let Some(t) = total
+            && buf.len() as u64 != t
+        {
+            bail!(
+                "download of {url} was cut short ({} of {t} bytes)",
+                buf.len()
+            );
+        }
+        Ok(buf)
     }
 
     /// Version codes worth trying, best first. Apps that publish one APK per
@@ -75,13 +285,16 @@ impl NetInstaller {
     /// the "suggested" one may not match this device.
     fn fdroid_candidates(&self, package: &str) -> Result<Vec<u64>> {
         let url = format!("{}/api/v1/packages/{package}", self.fdroid_repo);
-        let info: FdroidPackage = match self.agent.get(&url).call() {
-            Ok(mut r) => r.body_mut().read_json().context("bad reply from F-Droid")?,
+        let info: FdroidPackage = with_retry(|| match self.agent.get(&url).call() {
+            Ok(mut r) => r
+                .body_mut()
+                .read_json()
+                .with_context(|| format!("asking F-Droid about {package}")),
             Err(ureq::Error::StatusCode(404)) => {
-                bail!("{package} is not on F-Droid")
+                Err(ureq::Error::StatusCode(404)).context(format!("{package} is not on F-Droid"))
             }
-            Err(e) => return Err(e).with_context(|| format!("asking F-Droid about {package}")),
-        };
+            Err(e) => Err(e).with_context(|| format!("asking F-Droid about {package}")),
+        })?;
         Ok(fdroid_candidates_from(&info))
     }
 
@@ -111,20 +324,65 @@ fn fdroid_candidates_from(info: &FdroidPackage) -> Vec<u64> {
     out
 }
 
+/// Network errors worth retrying: anything but an HTTP 4xx answer.
+fn transient(e: &anyhow::Error) -> bool {
+    !e.chain().any(|c| {
+        matches!(
+            c.downcast_ref::<ureq::Error>(),
+            Some(ureq::Error::StatusCode(400..=499))
+        )
+    })
+}
+
+/// Try up to three times, backing off 2 s then 6 s, so one dropped
+/// connection to a busy mirror doesn't fail the whole install.
+fn with_retry<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut wait = Duration::from_secs(2);
+    let mut attempt = 1;
+    loop {
+        match f() {
+            Ok(v) => return Ok(v),
+            Err(e) if attempt < 3 && transient(&e) => {
+                if crate::adb::tracing() {
+                    eprintln!("[net] attempt {attempt} failed: {e:#}; retrying in {wait:?}");
+                }
+                std::thread::sleep(wait);
+                wait *= 3;
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl Installer for NetInstaller {
-    fn install(&self, target: &dyn Target, package: &str, source: &Source) -> Result<String> {
+    fn install(
+        &self,
+        target: &dyn Target,
+        package: &str,
+        source: &Source,
+        cert: Option<&str>,
+    ) -> Result<Installed> {
+        let done = |r: std::result::Result<Installed, Vec<Problem>>| {
+            r.map_err(|p| anyhow!("refusing to install {package}: {}", describe(&p)))
+        };
         match source {
             Source::Manual => bail!("{package} is marked manual; install it yourself"),
-            Source::Apk { path } => {
-                let bytes =
-                    std::fs::read(path).with_context(|| format!("cannot read APK {path}"))?;
-                target.install(&bytes)?;
-                Ok(format!("{} KB from {path}", bytes.len() / 1024))
+            Source::Apk { paths } => {
+                let apks = read_local(paths)?;
+                done(verify_and_install(
+                    target,
+                    package,
+                    &apks,
+                    cert,
+                    self.force,
+                    "local file",
+                )?)
             }
             Source::Url { url, sha256 } => {
                 let bytes = self.get_bytes(url)?;
@@ -134,31 +392,49 @@ impl Installer for NetInstaller {
                 {
                     bail!("SHA-256 mismatch for {url}: expected {want}, got {got}");
                 }
-                target.install(&bytes)?;
-                Ok(format!("{} KB, sha256 {}", bytes.len() / 1024, &got[..12]))
+                let host = url.split('/').nth(2).unwrap_or(url);
+                done(verify_and_install(
+                    target,
+                    package,
+                    &[bytes],
+                    cert,
+                    self.force,
+                    host,
+                )?)
             }
             Source::Fdroid => {
                 let candidates = self.fdroid_candidates(package)?;
                 let mut last_err = None;
+                // Only say "doesn't fit" when every build was the wrong CPU.
+                let mut only_abi = true;
                 for code in candidates {
                     let url = format!("{}/repo/{package}_{code}.apk", self.fdroid_repo);
                     let bytes = match self.get_bytes(&url) {
                         Ok(b) => b,
                         Err(e) => {
                             last_err = Some(e);
+                            only_abi = false;
                             continue;
                         }
                     };
-                    match target.install(&bytes) {
-                        Ok(()) => {
-                            return Ok(format!("F-Droid build {code}, {} KB", bytes.len() / 1024));
+                    let origin = format!("F-Droid (build {code})");
+                    match verify_and_install(target, package, &[bytes], cert, self.force, &origin) {
+                        Ok(Ok(installed)) => return Ok(installed),
+                        // Built for another CPU: try the next build, nothing installed.
+                        Ok(Err(p)) if p.iter().all(|x| matches!(x, Problem::Abi(_))) => {
+                            last_err = Some(anyhow!("{}", describe(&p)));
                         }
-                        // Wrong CPU architecture: try the next build.
+                        Ok(Err(p)) => bail!("refusing to install {package}: {}", describe(&p)),
                         Err(e) if e.to_string().contains("NO_MATCHING_ABIS") => last_err = Some(e),
                         Err(e) => return Err(e),
                     }
                 }
-                Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no F-Droid build found")))
+                let err = last_err.unwrap_or_else(|| anyhow!("no F-Droid build found"));
+                if only_abi {
+                    Err(err).context(format!("no F-Droid build of {package} fits this device"))
+                } else {
+                    Err(err)
+                }
             }
         }
     }
@@ -187,5 +463,37 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fdroid_candidates_from(&info), vec![1042, 1044, 1041]);
+    }
+
+    #[test]
+    fn retries_only_transient_errors() {
+        let mut calls = 0;
+        let r: Result<u8> = with_retry(|| {
+            calls += 1;
+            Err(ureq::Error::StatusCode(404)).context("not there")
+        });
+        assert!(r.is_err());
+        assert_eq!(calls, 1, "a 404 is final");
+        assert!(transient(&anyhow!(std::io::Error::other(
+            "peer disconnected"
+        ))));
+        assert!(!transient(
+            &anyhow::Error::new(ureq::Error::StatusCode(403)).context("x")
+        ));
+        assert!(transient(
+            &anyhow::Error::new(ureq::Error::StatusCode(503)).context("x")
+        ));
+    }
+
+    #[test]
+    fn folders_expand_to_their_apks() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/apk");
+        let files = local_apk_files(&[dir.display().to_string()]).unwrap();
+        assert!(files.len() >= 5, "{files:?}");
+        assert!(files.iter().all(|f| f.ends_with(".apk")));
+        let empty = std::env::temp_dir().join(format!("droidstate-noapk-{}", std::process::id()));
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(local_apk_files(&[empty.display().to_string()]).is_err());
+        std::fs::remove_dir_all(empty).ok();
     }
 }

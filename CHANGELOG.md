@@ -1,5 +1,26 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- APK inspection before every install: package name, min SDK, CPU ABIs
+  (including translated ones), required hardware, and signing certificate
+  (APK Signature Scheme v3/v2, or v1). Local APKs are checked during `plan`.
+- `cert = "<sha256>"` signer pins on any install source (`fdroid`, `apk`, `url`).
+  `apply` prints the signer of unpinned installs so they can be pinned.
+- Split APKs: `apk = ["base.apk", "split.apk"]` or a folder, installed in one
+  package-installer session that is abandoned on any failure.
+- `[device] abi` and `features` hardware guards.
+- `droidstate inspect <apk>...` shows package, versions, SDK range, ABIs,
+  required features and the signer, with a ready-to-paste profile line.
+- Download progress for APKs; F-Droid builds for the wrong CPU are skipped
+  before installing anything.
+
+### Changed
+- `plan` and `drift` exit `1` when the plan is blocked, and a blocked plan no
+  longer claims the device "matches the profile".
+- `{ fdroid = true }` and `{ manual = true }` table forms, so they can carry a pin.
+
 ## [0.1.0] - 2026-11-29
 
 First release.

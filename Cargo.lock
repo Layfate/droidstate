@@ -276,6 +276,7 @@ dependencies = [
  "anyhow",
  "clap",
  "dirs",
+ "miniz_oxide",
  "serde",
  "serde_json",
  "sha2",

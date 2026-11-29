@@ -60,6 +60,14 @@ pub struct RawDevice {
     pub model: Vec<String>,
     pub min_sdk: Option<u32>,
     pub max_sdk: Option<u32>,
+    /// Refuse to apply unless the device can run at least one of these ABIs
+    /// (`ro.product.cpu.abilist`), e.g. `["arm64-v8a"]`.
+    #[serde(default)]
+    pub abi: Vec<String>,
+    /// Refuse to apply unless the device has all of these features
+    /// (`cmd package list features`), e.g. `["android.hardware.nfc"]`.
+    #[serde(default)]
+    pub features: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -124,6 +132,8 @@ pub enum SettingWant {
 #[derive(Debug, Clone)]
 pub struct Install {
     pub source: Source,
+    /// Pinned signing-certificate SHA-256 (lowercase hex).
+    pub cert: Option<String>,
     /// Directory of the file that declared it, for relative APK paths.
     pub base_dir: PathBuf,
 }
@@ -303,6 +313,18 @@ fn merge(d: &mut Desired, raw: RawFile, label: &str, base_dir: &Path) -> Result<
     if dev.max_sdk.is_some() {
         d.device.max_sdk = dev.max_sdk;
     }
+    if !dev.abi.is_empty() {
+        d.device.abi = dev.abi;
+    }
+    // Feature requirements accumulate: every profile's needs must be met.
+    for f in dev.features {
+        if !valid_permission(&f) {
+            bail!("invalid feature name `{f}` in [device]");
+        }
+        if !d.device.features.contains(&f) {
+            d.device.features.push(f);
+        }
+    }
 
     // Packages: one file may not say two things about the same pattern.
     let mut seen: BTreeMap<String, &str> = BTreeMap::new();
@@ -336,7 +358,7 @@ fn merge(d: &mut Desired, raw: RawFile, label: &str, base_dir: &Path) -> Result<
         if let Some(prev) = seen.get(&pkg) {
             bail!("`{pkg}` is in [install] and also in packages.{prev}");
         }
-        let source = parse_source(&pkg, &value)?;
+        let (source, cert) = parse_source(&pkg, &value)?;
         if let Source::Url { url, .. } = &source
             && !url.starts_with("https://")
         {
@@ -346,6 +368,7 @@ fn merge(d: &mut Desired, raw: RawFile, label: &str, base_dir: &Path) -> Result<
             pkg,
             Install {
                 source,
+                cert,
                 base_dir: base_dir.to_path_buf(),
             },
         );
@@ -426,20 +449,21 @@ fn merge(d: &mut Desired, raw: RawFile, label: &str, base_dir: &Path) -> Result<
     Ok(())
 }
 
-fn parse_source(pkg: &str, v: &toml::Value) -> Result<Source> {
+/// An `[install]` value: the source, plus an optional signer pin.
+fn parse_source(pkg: &str, v: &toml::Value) -> Result<(Source, Option<String>)> {
+    let help = "use \"fdroid\", \"manual\", { apk = \"path\" }, { apk = [\"base.apk\", \"split.apk\"] }, \
+                { url = \"https://...\", sha256 = \"...\" } or { fdroid = true }, \
+                each optionally with cert = \"<signer SHA-256>\"";
     match v {
         toml::Value::String(s) => match s.as_str() {
-            "fdroid" | "f-droid" => Ok(Source::Fdroid),
-            "manual" => Ok(Source::Manual),
-            other => bail!(
-                "install.{pkg} = \"{other}\": use \"fdroid\", \"manual\", \
-                 {{ apk = \"path\" }} or {{ url = \"https://...\", sha256 = \"...\" }}"
-            ),
+            "fdroid" | "f-droid" => Ok((Source::Fdroid, None)),
+            "manual" => Ok((Source::Manual, None)),
+            other => bail!("install.{pkg} = \"{other}\": {help}"),
         },
         toml::Value::Table(t) => {
             for k in t.keys() {
-                if !["apk", "url", "sha256"].contains(&k.as_str()) {
-                    bail!("install.{pkg}: unknown key `{k}`");
+                if !["apk", "url", "sha256", "cert", "fdroid", "manual"].contains(&k.as_str()) {
+                    bail!("install.{pkg}: unknown key `{k}`; {help}");
                 }
             }
             let get = |k: &str| -> Result<Option<String>> {
@@ -449,24 +473,72 @@ fn parse_source(pkg: &str, v: &toml::Value) -> Result<Source> {
                     Some(_) => bail!("install.{pkg}.{k} must be a string"),
                 }
             };
+            let flag = |k: &str| -> Result<bool> {
+                match t.get(k) {
+                    None => Ok(false),
+                    Some(toml::Value::Boolean(b)) => Ok(*b),
+                    Some(_) => bail!("install.{pkg}.{k} must be true or false"),
+                }
+            };
             let sha256 = get("sha256")?.map(|s| s.to_ascii_lowercase());
             if let Some(h) = &sha256
                 && (h.len() != 64 || !h.chars().all(|c| c.is_ascii_hexdigit()))
             {
                 bail!("install.{pkg}.sha256 must be 64 hex characters");
             }
-            match (get("apk")?, get("url")?) {
-                (Some(path), None) => {
-                    if sha256.is_some() {
-                        bail!("install.{pkg}: sha256 is only used with url");
-                    }
-                    Ok(Source::Apk { path })
-                }
-                (None, Some(url)) => Ok(Source::Url { url, sha256 }),
-                _ => bail!("install.{pkg}: give exactly one of `apk` or `url`"),
+            let cert = match get("cert")? {
+                None => None,
+                Some(c) => Some(crate::apk::normalize_fingerprint(&c).ok_or_else(|| {
+                    anyhow!(
+                        "install.{pkg}.cert must be a SHA-256 certificate fingerprint \
+                         (64 hex characters; `droidstate inspect app.apk` prints it)"
+                    )
+                })?),
+            };
+            let apk: Option<Vec<String>> = match t.get("apk") {
+                None => None,
+                Some(toml::Value::String(s)) => Some(vec![s.clone()]),
+                Some(toml::Value::Array(items)) => Some(
+                    items
+                        .iter()
+                        .map(|i| match i {
+                            toml::Value::String(s) => Ok(s.clone()),
+                            _ => bail!("install.{pkg}.apk entries must be strings"),
+                        })
+                        .collect::<Result<_>>()?,
+                ),
+                Some(_) => bail!("install.{pkg}.apk must be a path or a list of paths"),
+            };
+            if apk.as_ref().is_some_and(Vec::is_empty) {
+                bail!("install.{pkg}.apk is an empty list");
             }
+            let url = get("url")?;
+            let (fdroid, manual) = (flag("fdroid")?, flag("manual")?);
+            let given = [apk.is_some(), url.is_some(), fdroid, manual]
+                .iter()
+                .filter(|x| **x)
+                .count();
+            if given != 1 {
+                bail!("install.{pkg}: give exactly one of `apk`, `url`, `fdroid` or `manual`");
+            }
+            if sha256.is_some() && url.is_none() {
+                bail!(
+                    "install.{pkg}: sha256 pins a downloaded file, so it needs `url` \
+                     (use `cert` to pin a signer)"
+                );
+            }
+            let source = if let Some(paths) = apk {
+                Source::Apk { paths }
+            } else if let Some(url) = url {
+                Source::Url { url, sha256 }
+            } else if fdroid {
+                Source::Fdroid
+            } else {
+                Source::Manual
+            };
+            Ok((source, cert))
         }
-        _ => bail!("install.{pkg}: expected a string or a table"),
+        _ => bail!("install.{pkg}: {help}"),
     }
 }
 
@@ -526,7 +598,9 @@ mod tests {
 
             [install]
             "org.fossify.gallery" = "fdroid"
-            "com.example.local" = { apk = "apps/x.apk" }
+            "com.example.local" = { apk = "apps/x.apk", cert = "3F:1C:7F:FB:FC:80:2F:79:25:0B:C6:A7:AC:43:23:61:EF:F8:8E:BD:9B:F3:06:74:E8:96:71:9A:C5:ED:12:16" }
+            "com.example.split" = { apk = ["base.apk", "split_en.apk"] }
+            "com.example.pinned" = { fdroid = true, cert = "3f1c7ffbfc802f79250bc6a7ac432361eff88ebd9bf30674e896719ac5ed1216" }
             "com.example.remote" = { url = "https://example.com/x.apk", sha256 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }
 
             [settings.global]
@@ -550,7 +624,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d.package_rules.len(), 3);
-        assert_eq!(d.install.len(), 3);
+        assert_eq!(d.install.len(), 5);
+        assert_eq!(
+            d.install["com.example.local"].cert.as_deref(),
+            Some("3f1c7ffbfc802f79250bc6a7ac432361eff88ebd9bf30674e896719ac5ed1216")
+        );
+        assert_eq!(d.install["com.example.pinned"].source, Source::Fdroid);
+        assert!(d.install["com.example.pinned"].cert.is_some());
+        assert_eq!(
+            d.install["com.example.split"].source,
+            Source::Apk {
+                paths: vec!["base.apk".into(), "split_en.apk".into()]
+            }
+        );
         assert_eq!(d.install["org.fossify.gallery"].source, Source::Fdroid);
         assert!(matches!(
             &d.install["com.example.remote"].source,
@@ -663,6 +749,20 @@ mod tests {
             )
             .is_err()
         );
+        for bad in [
+            r#"[install]
+               "com.x" = { apk = "a.apk", cert = "not-a-hash" }"#,
+            r#"[install]
+               "com.x" = { apk = "a.apk", url = "https://x/a.apk" }"#,
+            r#"[install]
+               "com.x" = { apk = [] }"#,
+            r#"[install]
+               "com.x" = { fdroid = true, sha256 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }"#,
+            r#"[device]
+               features = ["nfc; reboot"]"#,
+        ] {
+            assert!(parse(bad).is_err(), "should reject: {bad}");
+        }
         assert!(
             parse(
                 r#"[roles]

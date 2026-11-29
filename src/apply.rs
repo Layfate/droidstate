@@ -24,16 +24,34 @@ pub enum Event<'a> {
 pub struct Report {
     pub applied: usize,
     pub failed: Vec<(String, String)>,
+    /// Apps installed without a signer pin: (package, signer SHA-256).
+    pub unpinned: Vec<(String, String)>,
 }
 
 fn run_action(
     target: &dyn Target,
     installer: &dyn Installer,
     a: &Action,
+    report: &mut Report,
 ) -> Result<Option<String>> {
     match a {
-        Action::InstallApk { package, source } => {
-            installer.install(target, package, source).map(Some)
+        Action::InstallApk {
+            package,
+            source,
+            cert,
+        } => {
+            let done = installer.install(target, package, source, cert.as_deref())?;
+            if !done.pinned
+                && let Some(signer) = &done.signer
+            {
+                report.unpinned.push((package.clone(), signer.clone()));
+            }
+            let signer = match (&done.signer, done.pinned) {
+                (Some(s), true) => format!(", signer {}… pinned ✓", &s[..12]),
+                (Some(s), false) => format!(", signer {}…", &s[..12]),
+                (None, _) => String::new(),
+            };
+            Ok(Some(format!("{}{signer}", done.summary)))
         }
         Action::AddRoleHolder { role, package } => target.run(a).map(|()| None).map_err(|e| {
             e.context(format!(
@@ -56,13 +74,25 @@ pub fn apply(
     mut on: impl FnMut(Event),
 ) -> Result<Report> {
     let mut report = Report::default();
+    // Packages whose install failed: later changes to them are skipped
+    // with a clear reason instead of failing with a confusing one.
+    let mut failed_installs: Vec<String> = Vec::new();
     for change in &plan.changes {
+        if let Some(pkg) = change.actions.iter().find_map(|a| {
+            a.target_package()
+                .filter(|p| failed_installs.iter().any(|f| f == p))
+        }) {
+            let error = format!("skipped: installing {pkg} failed");
+            report.failed.push((change.subject.clone(), error.clone()));
+            on(Event::Failed { change, error });
+            continue;
+        }
         on(Event::Start { change });
         let mut ran = 0;
         let mut detail = None;
         let mut error = None;
         for a in &change.actions {
-            match run_action(target, installer, a) {
+            match run_action(target, installer, a, &mut report) {
                 Ok(d) => {
                     ran += 1;
                     detail = detail.or(d);
@@ -94,6 +124,9 @@ pub fn apply(
                 on(Event::Done { change, detail });
             }
             Some(e) => {
+                if let Some(Action::InstallApk { package, .. }) = change.actions.first() {
+                    failed_installs.push(package.clone());
+                }
                 report.failed.push((change.subject.clone(), e.clone()));
                 on(Event::Failed { change, error: e });
             }
