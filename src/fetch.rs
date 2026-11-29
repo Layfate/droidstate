@@ -166,6 +166,8 @@ pub struct NetInstaller {
     agent: ureq::Agent,
     fdroid_repo: String,
     force: bool,
+    /// A download that sends nothing for this long is abandoned and retried.
+    stall: Duration,
 }
 
 impl Default for NetInstaller {
@@ -206,6 +208,7 @@ impl NetInstaller {
             agent,
             fdroid_repo,
             force: false,
+            stall: Duration::from_secs(60),
         }
     }
 
@@ -236,20 +239,42 @@ impl NetInstaller {
         if total.is_some_and(|t| t > MAX_APK) {
             bail!("{url} is larger than {} MB", MAX_APK / 1024 / 1024);
         }
-        let mut reader = resp.body_mut().with_config().limit(MAX_APK).reader();
+        // Read on a helper thread so a connection that stops sending data
+        // fails after `stall` instead of hanging until the 30-minute deadline;
+        // with_retry then starts a fresh download. A stalled helper thread
+        // is left behind and ends when its socket times out or we exit.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(8);
+        std::thread::spawn(move || {
+            let mut reader = resp.body_mut().with_config().limit(MAX_APK).reader();
+            let mut chunk = vec![0u8; 64 * 1024];
+            loop {
+                let r = reader.read(&mut chunk).map(|n| chunk[..n].to_vec());
+                let end = !matches!(&r, Ok(c) if !c.is_empty());
+                if tx.send(r).is_err() || end {
+                    break;
+                }
+            }
+        });
         let name = url.rsplit('/').next().unwrap_or(url);
         let show = std::io::stderr().is_terminal() && !crate::adb::tracing();
         let mut buf = Vec::with_capacity(total.unwrap_or(1 << 20) as usize);
-        let mut chunk = vec![0u8; 64 * 1024];
         let mut last = Instant::now();
         loop {
-            let n = reader
-                .read(&mut chunk)
-                .with_context(|| format!("downloading {url}"))?;
-            if n == 0 {
+            let data = match rx.recv_timeout(self.stall) {
+                Ok(r) => r.with_context(|| format!("downloading {url}"))?,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => bail!(
+                    "download of {url} stalled: no data for {:.0} s ({} bytes received)",
+                    self.stall.as_secs_f32(),
+                    buf.len()
+                ),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    bail!("download of {url} ended unexpectedly")
+                }
+            };
+            if data.is_empty() {
                 break;
             }
-            buf.extend_from_slice(&chunk[..n]);
+            buf.extend_from_slice(&data);
             if show && last.elapsed() > Duration::from_millis(250) {
                 last = Instant::now();
                 let mb = |b: u64| b as f64 / 1_048_576.0;
@@ -443,6 +468,58 @@ impl Installer for NetInstaller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An HTTP server that announces 64 KB and then, for `/stall`, sends
+    /// 1 KB and goes quiet with the connection open.
+    fn serve() -> String {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut conn) = conn else { continue };
+                std::thread::spawn(move || {
+                    let mut req = [0u8; 1024];
+                    let n = conn.read(&mut req).unwrap_or(0);
+                    let stall = String::from_utf8_lossy(&req[..n]).starts_with("GET /stall");
+                    let body = vec![7u8; 64 * 1024];
+                    let _ = write!(
+                        conn,
+                        "HTTP/1.1 200 OK
+Content-Length: {}
+Connection: close
+
+",
+                        body.len()
+                    );
+                    if stall {
+                        let _ = conn.write_all(&body[..1024]);
+                        let _ = conn.flush();
+                        std::thread::sleep(Duration::from_secs(10));
+                    } else {
+                        let _ = conn.write_all(&body);
+                    }
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn stalled_downloads_fail_fast() {
+        let base = serve();
+        let mut net = NetInstaller::new();
+        net.stall = Duration::from_millis(500);
+        assert_eq!(
+            net.get_bytes_once(&format!("{base}/ok")).unwrap().len(),
+            64 * 1024
+        );
+        let started = Instant::now();
+        let err = net.get_bytes_once(&format!("{base}/stall")).unwrap_err();
+        assert!(format!("{err:#}").contains("stalled"), "{err:#}");
+        assert!(transient(&err));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 
     #[test]
     fn hashes() {

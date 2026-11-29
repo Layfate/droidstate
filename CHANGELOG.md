@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.2.0] - 2026-11-29
 
 ### Added
 - APK inspection before every install: package name, min SDK, CPU ABIs
@@ -26,6 +26,10 @@
 - `plan` and `drift` exit `1` when the plan is blocked, and a blocked plan no
   longer claims the device "matches the profile".
 - `{ fdroid = true }` and `{ manual = true }` table forms, so they can carry a pin.
+
+### Fixed
+- A download whose connection goes quiet now fails after 60 seconds and is retried,
+  instead of hanging for up to 30 minutes.
 
 ## [0.1.0] - 2026-11-29
 

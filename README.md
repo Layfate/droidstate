@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="droidstate logo" width="200">
+</p>
+
 # droidstate
 
 **Your phone's setup, as code.** Describe an Android device in one TOML file — which
