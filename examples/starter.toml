@@ -1,0 +1,56 @@
+# droidstate.toml: the state your phone should be in.
+#
+#   droidstate plan     show what would change
+#   droidstate apply    make the change (asks first, and saves an undo snapshot)
+#   droidstate drift    exit 2 if the phone no longer matches (great after OTA updates)
+#   droidstate undo     revert the last apply
+#
+# Docs: https://github.com/Layfate/Droidstate
+
+# Built-in profiles to start from (`droidstate profiles` lists them all).
+# Later entries, and this file itself, override earlier ones.
+extends = ["droidstate:fast-animations"]
+
+# Optional guard: refuse to apply this file to the wrong phone.
+# [device]
+# manufacturer = "Google"
+# model = ["Pixel 8", "Pixel 8 Pro"]
+# min_sdk = 30
+
+[packages]
+# Hidden for your user; nothing is deleted from the system image, and a
+# factory reset or `droidstate undo` brings it back. `*` globs work.
+remove = [
+  # "com.facebook.appmanager",
+]
+# Frozen in place; the safest option.
+disable = [
+  # "com.google.android.youtube",
+]
+# Make sure these stay enabled even if a glob above would catch them.
+enable = []
+
+[install]
+# "org.fossify.gallery" = "fdroid"                                 # latest from f-droid.org
+# "com.example.app" = { apk = "apps/example.apk" }                 # local file
+# "com.example.other" = { url = "https://example.com/x.apk", sha256 = "..." }
+# "com.whatsapp" = "manual"                                        # must be present; never fetched
+
+[settings.global]
+# private_dns_mode = "hostname"
+# private_dns_specifier = "dns.quad9.net"
+
+[settings.secure]
+
+[settings.system]
+# screen_off_timeout = 120000
+
+# [permissions."org.fossify.gallery"]
+# grant = ["READ_MEDIA_IMAGES"]       # android.permission. prefix is optional
+# revoke = ["ACCESS_FINE_LOCATION"]
+
+# [appops."com.google.android.youtube"]
+# RUN_IN_BACKGROUND = "ignore"         # allow | ignore | deny | default | foreground
+
+# [roles]
+# browser = "org.mozilla.fennec_fdroid" # browser | dialer | sms | home | assistant

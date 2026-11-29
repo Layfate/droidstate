@@ -1,0 +1,565 @@
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use droidstate::adb::AdbServer;
+use droidstate::android::{AdbTarget, Target};
+use droidstate::apply::{self, Event};
+use droidstate::capture;
+use droidstate::config::{self, Desired};
+use droidstate::fetch::NetInstaller;
+use droidstate::plan::{self, PlanOptions};
+use droidstate::profiles;
+use droidstate::render::{self, BOLD, CYAN, DIM, GREEN, RED, YELLOW, paint};
+use droidstate::snapshot::Store;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+const STARTER: &str = include_str!("../examples/starter.toml");
+
+#[derive(Parser)]
+#[command(
+    name = "droidstate",
+    version,
+    about = "Declarative configuration for Android devices over ADB",
+    long_about = "Describe a phone in droidstate.toml — packages to remove or disable, apps to \
+                  install, settings, permissions, app-ops and default apps — then plan, apply, \
+                  detect drift and undo. No root needed.",
+    after_help = "Start with `droidstate capture -o droidstate.toml` or `droidstate init`."
+)]
+struct Cli {
+    /// Device serial (see `droidstate devices`). Defaults to $ANDROID_SERIAL or the only device.
+    #[arg(short, long, global = true)]
+    serial: Option<String>,
+
+    /// Profile file.
+    #[arg(short, long, global = true, default_value = "droidstate.toml")]
+    file: PathBuf,
+
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Show what `apply` would change on the device.
+    Plan {
+        /// Print the plan as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Ignore device guards and the critical-package list.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Make the device match the profile (shows the plan and asks first).
+    Apply {
+        /// Don't ask for confirmation.
+        #[arg(short, long)]
+        yes: bool,
+        /// Ignore device guards and the critical-package list.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Exit 0 if the device matches the profile, 2 if it drifted.
+    Drift {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Undo the most recent apply on this device.
+    Undo {
+        /// List snapshots instead of undoing.
+        #[arg(long)]
+        list: bool,
+        /// Undo this snapshot id instead of the latest.
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Write a profile describing the device as it is now.
+    Capture {
+        /// Output file (default: stdout).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Include every setting, not just the curated list.
+        #[arg(long)]
+        all_settings: bool,
+        /// Look up installed apps on F-Droid and mark them "fdroid".
+        #[arg(long)]
+        fdroid: bool,
+        /// Overwrite the output file if it exists.
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// Check the profile for mistakes without touching a device.
+    Validate,
+    /// Write a commented starter droidstate.toml.
+    Init {
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// List built-in profiles, or print one.
+    Profiles { name: Option<String> },
+    /// List attached devices.
+    Devices,
+    /// Connect to a device over wireless debugging (`ip:port`).
+    Connect { addr: String },
+    /// Disconnect a wireless device.
+    Disconnect { addr: String },
+    /// Pair with a device for wireless debugging (Android 11+).
+    Pair {
+        /// The ip:port shown under "Pair device with pairing code".
+        addr: String,
+        /// The six-digit pairing code.
+        code: String,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(code) => code,
+        Err(e) => {
+            anstream::eprintln!("{} {e:#}", paint(RED.bold(), "error:"));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn load_profile(path: &Path) -> Result<Desired> {
+    if !path.exists() {
+        bail!(
+            "{} not found. Create one with `droidstate init`, or `droidstate capture -o {}` \
+             to start from your phone as it is.",
+            path.display(),
+            path.display()
+        );
+    }
+    let d = config::load(path)?;
+    if d.is_empty() {
+        bail!("{} doesn't ask for anything yet", path.display());
+    }
+    Ok(d)
+}
+
+fn connect(serial: Option<&str>) -> Result<AdbTarget> {
+    AdbTarget::select(AdbServer::from_env(), serial)
+}
+
+fn confirm(question: &str) -> Result<bool> {
+    if !std::io::stdin().is_terminal() {
+        bail!("not running in a terminal; pass --yes to confirm");
+    }
+    anstream::print!("{question} [y/N] ");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+fn write_new(path: &Path, text: &str, overwrite: bool) -> Result<()> {
+    if path.exists() && !overwrite {
+        bail!("{} already exists (use --overwrite)", path.display());
+    }
+    std::fs::write(path, text).with_context(|| format!("cannot write {}", path.display()))
+}
+
+fn run(cli: Cli) -> Result<ExitCode> {
+    let serial = cli.serial.as_deref();
+    match cli.cmd {
+        Cmd::Plan { json, force } => {
+            let desired = load_profile(&cli.file)?;
+            let target = connect(serial)?;
+            let plan = plan::build(&target, &desired, PlanOptions { force })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+            } else {
+                anstream::print!("{}", render::plan_text(&plan, &desired.sources));
+                if !plan.is_clean() && plan.blockers.is_empty() {
+                    anstream::println!(
+                        "{}",
+                        paint(DIM, "Run `droidstate apply` to make these changes.")
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Cmd::Drift { json } => {
+            let desired = load_profile(&cli.file)?;
+            let target = connect(serial)?;
+            let plan = plan::build(&target, &desired, PlanOptions::default())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+            } else if plan.is_clean() {
+                anstream::println!(
+                    "{}",
+                    paint(GREEN, "In sync: the device matches the profile.")
+                );
+            } else {
+                anstream::print!("{}", render::plan_text(&plan, &desired.sources));
+                anstream::println!("{}", paint(YELLOW, "Drift detected."));
+            }
+            Ok(if plan.is_clean() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            })
+        }
+
+        Cmd::Apply { yes, force } => {
+            let desired = load_profile(&cli.file)?;
+            let target = connect(serial)?;
+            let plan = plan::build(&target, &desired, PlanOptions { force })?;
+            anstream::print!("{}", render::plan_text(&plan, &desired.sources));
+            if !plan.blockers.is_empty() {
+                bail!("the plan is blocked (see above); fix the profile or pass --force");
+            }
+            if plan.is_clean() {
+                return Ok(ExitCode::SUCCESS);
+            }
+            if !yes && !confirm(&format!("\nApply to {}?", plan.device.label()))? {
+                anstream::println!("Nothing changed.");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let store = Store::open_default()?;
+            let mut snap = store.create(&plan.device, &cli.file.display().to_string())?;
+            anstream::println!();
+            let report = apply::apply(
+                &target,
+                &NetInstaller::new(),
+                &plan,
+                Some(&store),
+                &mut snap,
+                |ev| match ev {
+                    Event::Start { change } if change.kind == plan::Kind::Install => {
+                        anstream::println!(
+                            "  {} {}",
+                            paint(CYAN, "…"),
+                            paint(DIM, &format!("installing {}", change.subject))
+                        );
+                    }
+                    Event::Start { .. } => {}
+                    Event::Done { change, detail } => {
+                        let d = detail.map(|d| format!(" ({d})")).unwrap_or_default();
+                        anstream::println!(
+                            "  {} {} {}{}",
+                            paint(GREEN, "✓"),
+                            change.subject,
+                            paint(DIM, &format!("-> {}", change.to)),
+                            paint(DIM, &d)
+                        );
+                    }
+                    Event::Failed { change, error } => {
+                        anstream::println!(
+                            "  {} {}: {}",
+                            paint(RED, "✗"),
+                            change.subject,
+                            error.lines().next().unwrap_or("")
+                        );
+                    }
+                },
+            )?;
+            if !snap.entries.is_empty() {
+                anstream::println!(
+                    "\n{}",
+                    paint(
+                        DIM,
+                        &format!(
+                            "Snapshot {} saved. `droidstate undo` reverts this run.",
+                            snap.id
+                        )
+                    )
+                );
+            }
+            // Verify: read the device again and see what didn't stick.
+            let after = plan::build(&target, &desired, PlanOptions { force })?;
+            if after.is_clean() {
+                anstream::println!(
+                    "{}",
+                    paint(
+                        GREEN,
+                        &format!(
+                            "Applied {} change(s). Verified: the device matches the profile.",
+                            report.applied
+                        )
+                    )
+                );
+                Ok(ExitCode::SUCCESS)
+            } else {
+                anstream::println!(
+                    "{}",
+                    paint(
+                        YELLOW,
+                        &format!(
+                            "Applied {}, failed {}. {} change(s) still pending:",
+                            report.applied,
+                            report.failed.len(),
+                            after.changes.len()
+                        )
+                    )
+                );
+                for c in &after.changes {
+                    anstream::println!(
+                        "    {} {}  {} -> {}",
+                        paint(YELLOW, "~"),
+                        c.subject,
+                        c.from,
+                        c.to
+                    );
+                }
+                Ok(ExitCode::from(1))
+            }
+        }
+
+        Cmd::Undo { list, id, yes } => {
+            let target = connect(serial)?;
+            let info = target.info()?;
+            let store = Store::open_default()?;
+            if list {
+                let all = store.list(&info)?;
+                if all.is_empty() {
+                    anstream::println!("No snapshots for {}.", info.label());
+                }
+                for s in all.iter().rev() {
+                    let state = if s.undone {
+                        paint(DIM, "undone")
+                    } else {
+                        paint(GREEN, "active")
+                    };
+                    anstream::println!(
+                        "{}  {}  {} change(s)  {}  {}",
+                        paint(BOLD, &s.id),
+                        s.created,
+                        s.entries.len(),
+                        state,
+                        paint(DIM, &s.profile)
+                    );
+                }
+                anstream::println!(
+                    "{}",
+                    paint(DIM, &format!("stored in {}", store.root().display()))
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            let snap = match id {
+                Some(id) => store
+                    .list(&info)?
+                    .into_iter()
+                    .find(|s| s.id == id)
+                    .with_context(|| format!("no snapshot `{id}` for this device"))?,
+                None => match store.latest_active(&info)? {
+                    Some(s) => s,
+                    None => {
+                        anstream::println!("Nothing to undo on {}.", info.label());
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                },
+            };
+            if snap.undone {
+                anstream::println!("Snapshot {} was already undone.", snap.id);
+                return Ok(ExitCode::SUCCESS);
+            }
+            anstream::println!(
+                "{} {} ({}, {})",
+                paint(BOLD, "Undo snapshot"),
+                snap.id,
+                snap.created,
+                snap.profile
+            );
+            for (_, a) in snap.undo_actions() {
+                anstream::println!("    {} {}", paint(YELLOW, "~"), a.describe());
+            }
+            if !yes && !confirm(&format!("\nRevert on {}?", info.label()))? {
+                anstream::println!("Nothing changed.");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let mut snap = snap;
+            let report = apply::undo(&target, &mut snap, Some(&store), |a, err| match err {
+                None => anstream::println!("  {} {}", paint(GREEN, "✓"), a.describe()),
+                Some(e) => anstream::println!(
+                    "  {} {}: {}",
+                    paint(RED, "✗"),
+                    a.describe(),
+                    e.lines().next().unwrap_or("")
+                ),
+            })?;
+            if report.failed.is_empty() {
+                anstream::println!("{}", paint(GREEN, "Reverted."));
+                Ok(ExitCode::SUCCESS)
+            } else {
+                anstream::println!(
+                    "{}",
+                    paint(
+                        YELLOW,
+                        &format!(
+                            "{} step(s) failed; run `droidstate undo` again to retry them.",
+                            report.failed.len()
+                        )
+                    )
+                );
+                Ok(ExitCode::from(1))
+            }
+        }
+
+        Cmd::Capture {
+            output,
+            all_settings,
+            fdroid,
+            overwrite,
+        } => {
+            let target = connect(serial)?;
+            let installer = NetInstaller::new();
+            let lookup = |p: &str| installer.on_fdroid(p);
+            let text = capture::capture(
+                &target,
+                &capture::Options {
+                    all_settings,
+                    on_fdroid: if fdroid { Some(&lookup) } else { None },
+                },
+            )?;
+            match output {
+                Some(path) => {
+                    write_new(&path, &text, overwrite)?;
+                    anstream::eprintln!(
+                        "Wrote {}. Try `droidstate plan -f {}` next.",
+                        path.display(),
+                        path.display()
+                    );
+                }
+                None => print!("{text}"),
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Cmd::Validate => {
+            let d = load_profile(&cli.file)?;
+            let n = d.package_rules.len()
+                + d.install.len()
+                + d.settings.len()
+                + d.permissions.len()
+                + d.appops.len()
+                + d.roles.len();
+            anstream::println!(
+                "{} {} ({} rule(s) from {})",
+                paint(GREEN, "valid:"),
+                cli.file.display(),
+                n,
+                d.sources.join(" + ")
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Cmd::Init { overwrite } => {
+            write_new(&cli.file, STARTER, overwrite)?;
+            anstream::println!(
+                "Wrote {}. Edit it, then run `droidstate plan`.",
+                cli.file.display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Cmd::Profiles { name } => {
+            match name {
+                Some(n) => {
+                    let n = n.strip_prefix("droidstate:").unwrap_or(&n);
+                    let text =
+                        profiles::get(n).with_context(|| format!("no built-in profile `{n}`"))?;
+                    print!("{text}");
+                }
+                None => {
+                    let w = profiles::ALL
+                        .iter()
+                        .map(|(n, _)| n.len())
+                        .max()
+                        .unwrap_or(0)
+                        + 11;
+                    for (n, text) in profiles::ALL {
+                        anstream::println!(
+                            "{}  {}",
+                            paint(BOLD, &format!("{:<w$}", format!("droidstate:{n}"))),
+                            profiles::description(text)
+                        );
+                    }
+                    anstream::println!(
+                        "\n{}",
+                        paint(
+                            DIM,
+                            "Use one with `extends = [\"droidstate:<name>\"]` at the top of your profile."
+                        )
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Cmd::Devices => {
+            let server = AdbServer::from_env();
+            let devices = server.devices()?;
+            if devices.is_empty() {
+                anstream::println!(
+                    "No devices. Plug one in with USB debugging on, or `droidstate connect <ip:port>`."
+                );
+            }
+            for d in devices {
+                let state = match d.state.as_str() {
+                    "device" => paint(GREEN, "ready"),
+                    "unauthorized" => {
+                        paint(YELLOW, "unauthorized (accept the prompt on the phone)")
+                    }
+                    other => paint(YELLOW, other),
+                };
+                anstream::println!(
+                    "{:<24} {}  {}",
+                    d.serial,
+                    state,
+                    paint(DIM, d.model.as_deref().unwrap_or(""))
+                );
+            }
+            if let Ok(m) = server.mdns_services() {
+                let lines: Vec<&str> = m.lines().filter(|l| !l.trim().is_empty()).collect();
+                if !lines.is_empty() {
+                    anstream::println!("\n{}", paint(BOLD, "wireless debugging (mDNS)"));
+                    for l in lines {
+                        anstream::println!("  {}", paint(DIM, l));
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Cmd::Connect { addr } => {
+            let msg = AdbServer::from_env().connect_device(&addr)?;
+            anstream::println!("{}", msg.trim());
+            Ok(if msg.contains("connected to") {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
+
+        Cmd::Disconnect { addr } => {
+            anstream::println!("{}", AdbServer::from_env().disconnect_device(&addr)?.trim());
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Cmd::Pair { addr, code } => {
+            let msg = AdbServer::from_env().pair(&addr, &code)?;
+            anstream::println!("{}", msg.trim());
+            if msg.contains("Successfully paired") {
+                anstream::println!(
+                    "{}",
+                    paint(
+                        DIM,
+                        "Now `droidstate connect <ip:port>` using the port shown on the Wireless debugging screen."
+                    )
+                );
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(1))
+            }
+        }
+    }
+}

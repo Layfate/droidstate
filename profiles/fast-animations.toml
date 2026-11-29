@@ -1,0 +1,8 @@
+[profile]
+name = "fast-animations"
+description = "Halve all system animation durations (snappier UI, no functional change)"
+
+[settings.global]
+window_animation_scale = 0.5
+transition_animation_scale = 0.5
+animator_duration_scale = 0.5

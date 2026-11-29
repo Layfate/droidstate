@@ -1,0 +1,197 @@
+//! Executing a [`Plan`] and undoing a [`Snapshot`].
+
+use crate::android::{Action, Target};
+use crate::fetch::Installer;
+use crate::plan::{Change, Plan};
+use crate::snapshot::{Entry, Snapshot, Store};
+use anyhow::Result;
+
+pub enum Event<'a> {
+    Start {
+        change: &'a Change,
+    },
+    Done {
+        change: &'a Change,
+        detail: Option<String>,
+    },
+    Failed {
+        change: &'a Change,
+        error: String,
+    },
+}
+
+#[derive(Debug, Default)]
+pub struct Report {
+    pub applied: usize,
+    pub failed: Vec<(String, String)>,
+}
+
+fn run_action(
+    target: &dyn Target,
+    installer: &dyn Installer,
+    a: &Action,
+) -> Result<Option<String>> {
+    match a {
+        Action::InstallApk { package, source } => {
+            installer.install(target, package, source).map(Some)
+        }
+        Action::AddRoleHolder { role, package } => target.run(a).map(|()| None).map_err(|e| {
+            e.context(format!(
+                "Android refused to make {package} the {} app; it may not qualify for that role",
+                crate::android::role_alias(role)
+            ))
+        }),
+        other => target.run(other).map(|()| None),
+    }
+}
+
+/// Apply every change in order. A failing change doesn't stop the others;
+/// each change's undo is journaled as soon as any of its actions ran.
+pub fn apply(
+    target: &dyn Target,
+    installer: &dyn Installer,
+    plan: &Plan,
+    store: Option<&Store>,
+    snapshot: &mut Snapshot,
+    mut on: impl FnMut(Event),
+) -> Result<Report> {
+    let mut report = Report::default();
+    for change in &plan.changes {
+        on(Event::Start { change });
+        let mut ran = 0;
+        let mut detail = None;
+        let mut error = None;
+        for a in &change.actions {
+            match run_action(target, installer, a) {
+                Ok(d) => {
+                    ran += 1;
+                    detail = detail.or(d);
+                }
+                Err(e) => {
+                    error = Some(format!("{e:#}"));
+                    break;
+                }
+            }
+        }
+        if ran > 0 && !change.undo.is_empty() {
+            snapshot.entries.push(Entry {
+                summary: format!(
+                    "{} {}: {} -> {}",
+                    change.kind.heading(),
+                    change.subject,
+                    change.from,
+                    change.to
+                ),
+                undo: change.undo.clone(),
+            });
+            if let Some(store) = store {
+                store.save(snapshot)?;
+            }
+        }
+        match error {
+            None => {
+                report.applied += 1;
+                on(Event::Done { change, detail });
+            }
+            Some(e) => {
+                report.failed.push((change.subject.clone(), e.clone()));
+                on(Event::Failed { change, error: e });
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// Is this action's effect already in place? Lets undo skip steps that
+/// something else (another snapshot, the user, an OTA) already reverted.
+pub fn satisfied(target: &dyn Target, a: &Action) -> Result<bool> {
+    use crate::android::PkgState::*;
+    let pkg_state = |p: &str| target.packages().map(|inv| inv.state(p));
+    Ok(match a {
+        Action::RemoveForUser { package } | Action::Uninstall { package } => {
+            matches!(pkg_state(package)?, Removed | Absent)
+        }
+        Action::RestoreForUser { package } => matches!(pkg_state(package)?, Enabled | Disabled),
+        Action::Disable { package } => pkg_state(package)? == Disabled,
+        Action::Enable { package } => pkg_state(package)? == Enabled,
+        Action::InstallApk { .. } => false,
+        Action::PutSetting {
+            namespace,
+            key,
+            value,
+        } => target
+            .settings(*namespace)?
+            .get(key)
+            .is_some_and(|v| crate::config::same_setting(v, value)),
+        Action::DeleteSetting { namespace, key } => !target.settings(*namespace)?.contains_key(key),
+        Action::Grant {
+            package,
+            permission,
+        } => target
+            .permissions(package)?
+            .is_some_and(|p| p.is_granted(permission)),
+        Action::Revoke {
+            package,
+            permission,
+        } => target
+            .permissions(package)?
+            .is_none_or(|p| !p.is_granted(permission)),
+        Action::SetAppop { package, op, mode } => &target.appop(package, op)? == mode,
+        Action::AddRoleHolder { role, package } => {
+            target.role_holders(role)?.iter().any(|h| h == package)
+        }
+        Action::RemoveRoleHolder { role, package } => {
+            !target.role_holders(role)?.iter().any(|h| h == package)
+        }
+    })
+}
+
+/// Run a snapshot's undo actions, newest change first. Steps whose effect is
+/// already in place are skipped. Entries that undo cleanly are dropped from
+/// the snapshot; failures stay so a re-run can retry them.
+pub fn undo(
+    target: &dyn Target,
+    snapshot: &mut Snapshot,
+    store: Option<&Store>,
+    mut on: impl FnMut(&Action, Option<&str>),
+) -> Result<Report> {
+    let mut report = Report::default();
+    let mut failed_entries = Vec::new();
+    for (i, entry) in snapshot.entries.iter().enumerate().rev() {
+        let mut ok = true;
+        for a in &entry.undo {
+            if satisfied(target, a).unwrap_or(false) {
+                on(a, None);
+                continue;
+            }
+            match target.run(a) {
+                Ok(()) => on(a, None),
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    on(a, Some(&msg));
+                    report.failed.push((a.describe(), msg));
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            report.applied += 1;
+        } else {
+            failed_entries.push(i);
+        }
+    }
+    let kept: Vec<Entry> = snapshot
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| failed_entries.contains(i))
+        .map(|(_, e)| e.clone())
+        .collect();
+    snapshot.entries = kept;
+    snapshot.undone = snapshot.entries.is_empty();
+    if let Some(store) = store {
+        store.save(snapshot)?;
+    }
+    Ok(report)
+}

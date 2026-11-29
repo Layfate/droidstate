@@ -1,0 +1,18 @@
+[profile]
+name = "google-extras"
+description = "Disable optional Google consumer apps that nothing else depends on"
+
+# Only standalone consumer apps are listed: no Play Services, Play Store,
+# keyboard, dialer, messages, camera, launcher or system components.
+# Everything is disabled (not removed), so it is one `droidstate undo` away.
+[packages]
+disable = [
+  "com.google.android.apps.tachyon",          # Google Meet (formerly Duo)
+  "com.google.android.videos",                # Google TV / Play Movies
+  "com.google.android.apps.youtube.music",    # YouTube Music
+  "com.google.android.apps.youtube.kids",     # YouTube Kids
+  "com.google.android.apps.magazines",        # Google News
+  "com.google.android.apps.books",            # Google Play Books
+  "com.google.android.apps.subscriptions.red",# Google One
+  "com.google.android.apps.podcasts",         # Google Podcasts (discontinued)
+]

@@ -1,0 +1,12 @@
+[profile]
+name = "facebook-preinstalls"
+description = "Disable the Facebook services that OEMs preload (they run even if you never install Facebook)"
+
+# Disabled rather than removed: `droidstate undo` or moving them to
+# packages.enable brings them straight back.
+[packages]
+disable = [
+  "com.facebook.appmanager",   # Facebook App Manager (silent updater)
+  "com.facebook.services",     # Facebook Services
+  "com.facebook.system",       # Facebook App Installer
+]

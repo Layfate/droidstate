@@ -1,0 +1,8 @@
+[profile]
+name = "private-dns-quad9"
+description = "Encrypted DNS-over-TLS for every app via Quad9 (malware blocking, non-profit)"
+
+# Same as Settings > Network > Private DNS > "Private DNS provider hostname".
+[settings.global]
+private_dns_mode = "hostname"
+private_dns_specifier = "dns.quad9.net"

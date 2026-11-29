@@ -1,0 +1,23 @@
+[profile]
+name = "samsung-extras"
+description = "Disable Bixby, Game Launcher, AR Emoji and other optional One UI extras"
+
+# Optional One UI apps that are widely disabled. Not every package exists on
+# every model; missing ones are simply reported and skipped.
+# Everything is disabled (not removed), so it is one `droidstate undo` away.
+[device]
+manufacturer = "samsung"
+
+[packages]
+disable = [
+  "com.samsung.android.bixby.agent",          # Bixby Voice
+  "com.samsung.android.bixby.wakeup",         # "Hi Bixby" wake word
+  "com.samsung.android.app.spage",            # Samsung Free / Bixby Home
+  "com.samsung.android.bixbyvision.framework",# Bixby Vision
+  "com.samsung.android.visionintelligence",   # Bixby Vision helper
+  "com.samsung.android.app.tips",             # Tips
+  "com.samsung.android.game.gamehome",        # Game Launcher
+  "com.samsung.android.game.gametools",       # Game Tools overlay
+  "com.samsung.android.aremoji",              # AR Emoji
+  "com.samsung.android.ardrawing",            # AR Doodle
+]

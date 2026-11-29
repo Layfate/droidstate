@@ -1,0 +1,8 @@
+[profile]
+name = "private-dns-adguard"
+description = "Encrypted DNS-over-TLS for every app via AdGuard DNS (blocks ads and trackers)"
+
+# Same as Settings > Network > Private DNS > "Private DNS provider hostname".
+[settings.global]
+private_dns_mode = "hostname"
+private_dns_specifier = "dns.adguard-dns.com"

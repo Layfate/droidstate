@@ -1,0 +1,774 @@
+//! The `droidstate.toml` format and how profiles combine.
+//!
+//! A file may `extends = [...]` other files or built-in profiles
+//! (`"droidstate:<name>"`). Files are applied in order (parents first, then
+//! the file itself), and for any single thing — a package, a setting, a
+//! permission — the last file that mentions it wins. Within one package
+//! list, an exact package name always beats a glob.
+
+use crate::android::{
+    APPOP_MODES, Namespace, Source, normalize_permission, normalize_role, valid_appop,
+    valid_package, valid_permission, valid_setting_key,
+};
+use crate::profiles;
+use anyhow::{Context, Result, anyhow, bail};
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+// ------------------------------------------------------------- raw schema
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFile {
+    #[serde(default)]
+    extends: Vec<String>,
+    /// Read by humans and `droidstate profiles`; accepted here so it parses.
+    #[serde(default)]
+    #[allow(dead_code)]
+    profile: RawProfileMeta,
+    #[serde(default)]
+    device: RawDevice,
+    #[serde(default)]
+    packages: RawPackages,
+    #[serde(default)]
+    install: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    settings: RawSettings,
+    #[serde(default)]
+    permissions: BTreeMap<String, RawPermissions>,
+    #[serde(default)]
+    appops: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default)]
+    roles: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawProfileMeta {
+    pub name: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RawDevice {
+    /// Refuse to apply unless `ro.product.manufacturer` matches (case-insensitive).
+    pub manufacturer: Option<String>,
+    /// Refuse to apply unless `ro.product.model` matches one of these.
+    #[serde(default)]
+    pub model: Vec<String>,
+    pub min_sdk: Option<u32>,
+    pub max_sdk: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPackages {
+    #[serde(default)]
+    remove: Vec<String>,
+    #[serde(default)]
+    disable: Vec<String>,
+    #[serde(default)]
+    enable: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSettings {
+    #[serde(default)]
+    global: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    secure: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    system: BTreeMap<String, toml::Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPermissions {
+    #[serde(default)]
+    grant: Vec<String>,
+    #[serde(default)]
+    revoke: Vec<String>,
+}
+
+// --------------------------------------------------------- merged desire
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WantPkg {
+    Remove,
+    Disable,
+    Enable,
+}
+
+#[derive(Debug, Clone)]
+pub struct PackageRule {
+    pub pattern: String,
+    pub want: WantPkg,
+    pub origin: String,
+}
+
+impl PackageRule {
+    pub fn is_glob(&self) -> bool {
+        self.pattern.contains('*')
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingWant {
+    Put(String),
+    Unset,
+}
+
+#[derive(Debug, Clone)]
+pub struct Install {
+    pub source: Source,
+    /// Directory of the file that declared it, for relative APK paths.
+    pub base_dir: PathBuf,
+}
+
+/// The fully merged state a device should be in.
+#[derive(Debug, Clone, Default)]
+pub struct Desired {
+    /// Every file and built-in profile that contributed, in apply order.
+    pub sources: Vec<String>,
+    pub device: RawDevice,
+    /// In declaration order; later rules win.
+    pub package_rules: Vec<PackageRule>,
+    pub install: BTreeMap<String, Install>,
+    pub settings: BTreeMap<(Namespace, String), SettingWant>,
+    pub permissions: BTreeMap<(String, String), bool>,
+    pub appops: BTreeMap<(String, String), String>,
+    pub roles: BTreeMap<String, String>,
+}
+
+impl Desired {
+    /// The rule that decides `pkg`: the last exact rule, else the last
+    /// matching glob.
+    pub fn rule_for(&self, pkg: &str) -> Option<&PackageRule> {
+        self.package_rules
+            .iter()
+            .rev()
+            .find(|r| !r.is_glob() && r.pattern == pkg)
+            .or_else(|| {
+                self.package_rules
+                    .iter()
+                    .rev()
+                    .find(|r| r.is_glob() && crate::android::glob_match(&r.pattern, pkg))
+            })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.package_rules.is_empty()
+            && self.install.is_empty()
+            && self.settings.is_empty()
+            && self.permissions.is_empty()
+            && self.appops.is_empty()
+            && self.roles.is_empty()
+    }
+}
+
+// ----------------------------------------------------------------- loading
+
+/// Load a profile file and everything it extends.
+pub fn load(path: &Path) -> Result<Desired> {
+    let mut d = Desired::default();
+    let mut stack = Vec::new();
+    load_into(&mut d, &Origin::File(path.to_path_buf()), &mut stack)?;
+    Ok(d)
+}
+
+/// Load from a string (used for built-in profiles and tests).
+pub fn load_str(text: &str, label: &str, base_dir: &Path) -> Result<Desired> {
+    let mut d = Desired::default();
+    let mut stack = vec![label.to_string()];
+    apply_text(&mut d, text, label, base_dir, &mut stack)?;
+    Ok(d)
+}
+
+#[derive(Debug, Clone)]
+enum Origin {
+    File(PathBuf),
+    Builtin(String),
+}
+
+fn load_into(d: &mut Desired, origin: &Origin, stack: &mut Vec<String>) -> Result<()> {
+    let (text, label, base_dir) = match origin {
+        Origin::File(p) => {
+            let text = std::fs::read_to_string(p)
+                .with_context(|| format!("cannot read profile {}", p.display()))?;
+            let canon = p
+                .canonicalize()
+                .map(strip_verbatim)
+                .unwrap_or_else(|_| p.clone());
+            let base = canon.parent().map(Path::to_path_buf).unwrap_or_default();
+            (text, canon.display().to_string(), base)
+        }
+        Origin::Builtin(name) => {
+            let text = profiles::get(name)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "unknown built-in profile `droidstate:{name}` (see `droidstate profiles`)"
+                    )
+                })?
+                .to_string();
+            (text, format!("droidstate:{name}"), PathBuf::new())
+        }
+    };
+    if stack.contains(&label) {
+        bail!("profile cycle: {} -> {label}", stack.join(" -> "));
+    }
+    stack.push(label.clone());
+    apply_text(d, &text, &label, &base_dir, stack)?;
+    stack.pop();
+    Ok(())
+}
+
+fn apply_text(
+    d: &mut Desired,
+    text: &str,
+    label: &str,
+    base_dir: &Path,
+    stack: &mut Vec<String>,
+) -> Result<()> {
+    let raw: RawFile = toml::from_str(text).map_err(|e| anyhow!("{label}: {e}"))?;
+
+    for parent in &raw.extends {
+        let origin = match parent.strip_prefix("droidstate:") {
+            Some(name) => Origin::Builtin(name.to_string()),
+            None => {
+                if base_dir.as_os_str().is_empty() {
+                    bail!("{label}: built-in profiles can only extend other built-in profiles");
+                }
+                Origin::File(base_dir.join(parent))
+            }
+        };
+        load_into(d, &origin, stack)?;
+    }
+
+    let short = short_label(label);
+    d.sources.push(short.clone());
+    merge(d, raw, &short, base_dir).with_context(|| format!("in {short}"))
+}
+
+/// Windows `canonicalize` returns `\\?\C:\...`; show people `C:\...`.
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => p,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn strips_windows_verbatim_prefix() {
+    assert_eq!(
+        strip_verbatim(PathBuf::from(r"\\?\C:\x\y.toml")),
+        PathBuf::from(r"C:\x\y.toml")
+    );
+    assert_eq!(
+        strip_verbatim(PathBuf::from(r"\\?\UNC\srv\share")),
+        PathBuf::from(r"\\?\UNC\srv\share")
+    );
+    assert_eq!(
+        strip_verbatim(PathBuf::from("/home/u/a.toml")),
+        PathBuf::from("/home/u/a.toml")
+    );
+}
+
+fn short_label(label: &str) -> String {
+    if label.starts_with("droidstate:") {
+        return label.to_string();
+    }
+    Path::new(label)
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_else(|| label.to_string())
+}
+
+fn merge(d: &mut Desired, raw: RawFile, label: &str, base_dir: &Path) -> Result<()> {
+    // Device guards: a later file can tighten or replace them.
+    let dev = raw.device;
+    if dev.manufacturer.is_some() {
+        d.device.manufacturer = dev.manufacturer;
+    }
+    if !dev.model.is_empty() {
+        d.device.model = dev.model;
+    }
+    if dev.min_sdk.is_some() {
+        d.device.min_sdk = dev.min_sdk;
+    }
+    if dev.max_sdk.is_some() {
+        d.device.max_sdk = dev.max_sdk;
+    }
+
+    // Packages: one file may not say two things about the same pattern.
+    let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+    for (list, want, name) in [
+        (&raw.packages.remove, WantPkg::Remove, "remove"),
+        (&raw.packages.disable, WantPkg::Disable, "disable"),
+        (&raw.packages.enable, WantPkg::Enable, "enable"),
+    ] {
+        for pat in list {
+            if !valid_package(pat, true) {
+                bail!("invalid package name or pattern `{pat}` in packages.{name}");
+            }
+            if pat.chars().all(|c| c == '*' || c == '.') {
+                bail!("pattern `{pat}` in packages.{name} would match every package");
+            }
+            if let Some(prev) = seen.insert(pat.clone(), name) {
+                bail!("`{pat}` is listed in both packages.{prev} and packages.{name}");
+            }
+            d.package_rules.push(PackageRule {
+                pattern: pat.clone(),
+                want,
+                origin: label.to_string(),
+            });
+        }
+    }
+
+    for (pkg, value) in raw.install {
+        if !valid_package(&pkg, false) {
+            bail!("invalid package name `{pkg}` in [install]");
+        }
+        if let Some(prev) = seen.get(&pkg) {
+            bail!("`{pkg}` is in [install] and also in packages.{prev}");
+        }
+        let source = parse_source(&pkg, &value)?;
+        if let Source::Url { url, .. } = &source
+            && !url.starts_with("https://")
+        {
+            bail!("install.{pkg}: only https:// URLs are allowed");
+        }
+        d.install.insert(
+            pkg,
+            Install {
+                source,
+                base_dir: base_dir.to_path_buf(),
+            },
+        );
+    }
+    // An exact package rule in a later file overrides an earlier install.
+    for r in &d.package_rules {
+        if r.origin == label && !r.is_glob() {
+            d.install.remove(&r.pattern);
+        }
+    }
+
+    for (ns, map) in [
+        (Namespace::Global, raw.settings.global),
+        (Namespace::Secure, raw.settings.secure),
+        (Namespace::System, raw.settings.system),
+    ] {
+        for (key, value) in map {
+            if !valid_setting_key(&key) {
+                bail!("invalid setting key `{key}` in settings.{ns}");
+            }
+            let want = setting_value(&value).with_context(|| format!("settings.{ns}.{key}"))?;
+            d.settings.insert((ns, key), want);
+        }
+    }
+
+    for (pkg, perms) in raw.permissions {
+        if !valid_package(&pkg, false) {
+            bail!("invalid package name `{pkg}` in [permissions]");
+        }
+        let mut here = BTreeSet::new();
+        for (list, granted) in [(&perms.grant, true), (&perms.revoke, false)] {
+            for p in list {
+                let p = normalize_permission(p);
+                if !valid_permission(&p) {
+                    bail!("invalid permission `{p}` for {pkg}");
+                }
+                if !here.insert(p.clone()) {
+                    bail!("permission `{p}` for {pkg} is both granted and revoked");
+                }
+                d.permissions.insert((pkg.clone(), p), granted);
+            }
+        }
+    }
+
+    for (pkg, ops) in raw.appops {
+        if !valid_package(&pkg, false) {
+            bail!("invalid package name `{pkg}` in [appops]");
+        }
+        for (op, mode) in ops {
+            let op = op.to_ascii_uppercase();
+            if !valid_appop(&op) {
+                bail!("invalid app-op `{op}` for {pkg}");
+            }
+            let mode = mode.to_ascii_lowercase();
+            if !APPOP_MODES.contains(&mode.as_str()) {
+                bail!(
+                    "app-op {op} for {pkg}: mode must be one of {}",
+                    APPOP_MODES.join(", ")
+                );
+            }
+            d.appops.insert((pkg.clone(), op), mode);
+        }
+    }
+
+    for (role, pkg) in raw.roles {
+        let role = normalize_role(&role);
+        if !role.contains('.') || !valid_permission(&role) {
+            bail!(
+                "unknown role `{role}`; use browser, dialer, sms, home, assistant, \
+                 or a full id like android.app.role.BROWSER"
+            );
+        }
+        if !valid_package(&pkg, false) {
+            bail!("invalid package name `{pkg}` for role {role}");
+        }
+        d.roles.insert(role, pkg);
+    }
+    Ok(())
+}
+
+fn parse_source(pkg: &str, v: &toml::Value) -> Result<Source> {
+    match v {
+        toml::Value::String(s) => match s.as_str() {
+            "fdroid" | "f-droid" => Ok(Source::Fdroid),
+            "manual" => Ok(Source::Manual),
+            other => bail!(
+                "install.{pkg} = \"{other}\": use \"fdroid\", \"manual\", \
+                 {{ apk = \"path\" }} or {{ url = \"https://...\", sha256 = \"...\" }}"
+            ),
+        },
+        toml::Value::Table(t) => {
+            for k in t.keys() {
+                if !["apk", "url", "sha256"].contains(&k.as_str()) {
+                    bail!("install.{pkg}: unknown key `{k}`");
+                }
+            }
+            let get = |k: &str| -> Result<Option<String>> {
+                match t.get(k) {
+                    None => Ok(None),
+                    Some(toml::Value::String(s)) => Ok(Some(s.clone())),
+                    Some(_) => bail!("install.{pkg}.{k} must be a string"),
+                }
+            };
+            let sha256 = get("sha256")?.map(|s| s.to_ascii_lowercase());
+            if let Some(h) = &sha256
+                && (h.len() != 64 || !h.chars().all(|c| c.is_ascii_hexdigit()))
+            {
+                bail!("install.{pkg}.sha256 must be 64 hex characters");
+            }
+            match (get("apk")?, get("url")?) {
+                (Some(path), None) => {
+                    if sha256.is_some() {
+                        bail!("install.{pkg}: sha256 is only used with url");
+                    }
+                    Ok(Source::Apk { path })
+                }
+                (None, Some(url)) => Ok(Source::Url { url, sha256 }),
+                _ => bail!("install.{pkg}: give exactly one of `apk` or `url`"),
+            }
+        }
+        _ => bail!("install.{pkg}: expected a string or a table"),
+    }
+}
+
+fn setting_value(v: &toml::Value) -> Result<SettingWant> {
+    Ok(match v {
+        toml::Value::String(s) => SettingWant::Put(s.clone()),
+        toml::Value::Integer(i) => SettingWant::Put(i.to_string()),
+        toml::Value::Float(f) => SettingWant::Put(format_float(*f)),
+        toml::Value::Boolean(b) => SettingWant::Put(if *b { "1" } else { "0" }.into()),
+        toml::Value::Table(t)
+            if t.len() == 1 && t.get("unset") == Some(&toml::Value::Boolean(true)) =>
+        {
+            SettingWant::Unset
+        }
+        _ => bail!("expected a string, number, boolean or {{ unset = true }}"),
+    })
+}
+
+fn format_float(f: f64) -> String {
+    if f.fract() == 0.0 && f.abs() < 1e15 {
+        format!("{f:.1}")
+    } else {
+        f.to_string()
+    }
+}
+
+/// Do two setting values mean the same thing? `0.5` == `.50`, `1` == `1.0`.
+pub fn same_setting(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Result<Desired> {
+        load_str(text, "test.toml", Path::new("."))
+    }
+
+    #[test]
+    fn full_example_parses() {
+        let d = parse(
+            r#"
+            [device]
+            manufacturer = "Google"
+            min_sdk = 30
+
+            [packages]
+            remove = ["com.facebook.appmanager", "com.samsung.android.bixby.*"]
+            disable = ["com.google.android.youtube"]
+
+            [install]
+            "org.fossify.gallery" = "fdroid"
+            "com.example.local" = { apk = "apps/x.apk" }
+            "com.example.remote" = { url = "https://example.com/x.apk", sha256 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }
+
+            [settings.global]
+            animator_duration_scale = 0.5
+            window_animation_scale = 1
+            stay_on_while_plugged_in = true
+            private_dns_specifier = "dns.quad9.net"
+            [settings.secure]
+            some_key = { unset = true }
+
+            [permissions."org.fossify.gallery"]
+            grant = ["READ_MEDIA_IMAGES"]
+            revoke = ["android.permission.ACCESS_FINE_LOCATION"]
+
+            [appops."com.google.android.youtube"]
+            run_in_background = "IGNORE"
+
+            [roles]
+            browser = "org.mozilla.fennec_fdroid"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(d.package_rules.len(), 3);
+        assert_eq!(d.install.len(), 3);
+        assert_eq!(d.install["org.fossify.gallery"].source, Source::Fdroid);
+        assert!(matches!(
+            &d.install["com.example.remote"].source,
+            Source::Url { sha256: Some(h), .. } if h.chars().all(|c| c == 'a')
+        ));
+        assert_eq!(
+            d.settings[&(Namespace::Global, "animator_duration_scale".into())],
+            SettingWant::Put("0.5".into())
+        );
+        assert_eq!(
+            d.settings[&(Namespace::Global, "window_animation_scale".into())],
+            SettingWant::Put("1".into())
+        );
+        assert_eq!(
+            d.settings[&(Namespace::Global, "stay_on_while_plugged_in".into())],
+            SettingWant::Put("1".into())
+        );
+        assert_eq!(
+            d.settings[&(Namespace::Secure, "some_key".into())],
+            SettingWant::Unset
+        );
+        assert!(
+            d.permissions[&(
+                "org.fossify.gallery".into(),
+                "android.permission.READ_MEDIA_IMAGES".into()
+            )]
+        );
+        assert!(
+            !d.permissions[&(
+                "org.fossify.gallery".into(),
+                "android.permission.ACCESS_FINE_LOCATION".into()
+            )]
+        );
+        assert_eq!(
+            d.appops[&(
+                "com.google.android.youtube".into(),
+                "RUN_IN_BACKGROUND".into()
+            )],
+            "ignore"
+        );
+        assert_eq!(
+            d.roles["android.app.role.BROWSER"],
+            "org.mozilla.fennec_fdroid"
+        );
+        assert_eq!(d.device.min_sdk, Some(30));
+    }
+
+    #[test]
+    fn exact_rule_beats_glob() {
+        let d = parse(
+            r#"
+            [packages]
+            remove = ["com.samsung.*"]
+            enable = ["com.samsung.android.keyboard"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            d.rule_for("com.samsung.android.keyboard").unwrap().want,
+            WantPkg::Enable
+        );
+        assert_eq!(
+            d.rule_for("com.samsung.android.bixby").unwrap().want,
+            WantPkg::Remove
+        );
+        assert!(d.rule_for("com.google.x").is_none());
+    }
+
+    #[test]
+    fn rejects_injection_and_nonsense() {
+        assert!(
+            parse(
+                r#"[packages]
+            remove = ["com.x; reboot"]"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                r#"[packages]
+            remove = ["*"]"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                r#"[settings.global]
+            "a b" = 1"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                r#"[appops."com.x"]
+            CAMERA = "sometimes""#
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                r#"[install]
+            "com.x" = { url = "http://insecure/x.apk" }"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                r#"[install]
+            "com.x" = "github""#
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                r#"[roles]
+            toaster = "com.x""#
+            )
+            .is_err()
+        );
+        assert!(parse("unknown_table = 1").is_err());
+    }
+
+    #[test]
+    fn same_file_conflicts_are_errors() {
+        assert!(
+            parse(
+                r#"[packages]
+            remove = ["com.x"]
+            disable = ["com.x"]"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                r#"[packages]
+            remove = ["com.x"]
+            [install]
+            "com.x" = "fdroid""#
+            )
+            .is_err()
+        );
+        assert!(
+            parse(
+                r#"[permissions."com.x"]
+            grant = ["CAMERA"]
+            revoke = ["android.permission.CAMERA"]"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn extends_merges_with_later_files_winning() {
+        let dir = std::env::temp_dir().join(format!("droidstate-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("base.toml"),
+            r#"
+            [packages]
+            disable = ["com.a", "com.b"]
+            [settings.global]
+            animator_duration_scale = 0.5
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("main.toml"),
+            r#"
+            extends = ["base.toml", "droidstate:fast-animations"]
+            [packages]
+            enable = ["com.b"]
+            [settings.global]
+            animator_duration_scale = 0
+            "#,
+        )
+        .unwrap();
+        let d = load(&dir.join("main.toml")).unwrap();
+        assert_eq!(
+            d.sources,
+            vec!["base.toml", "droidstate:fast-animations", "main.toml"]
+        );
+        assert_eq!(d.rule_for("com.a").unwrap().want, WantPkg::Disable);
+        assert_eq!(d.rule_for("com.b").unwrap().want, WantPkg::Enable);
+        assert_eq!(
+            d.settings[&(Namespace::Global, "animator_duration_scale".into())],
+            SettingWant::Put("0".into())
+        );
+        // From the built-in profile, untouched by main.toml:
+        assert!(
+            d.settings
+                .contains_key(&(Namespace::Global, "window_animation_scale".into()))
+        );
+
+        std::fs::write(dir.join("loop.toml"), r#"extends = ["loop.toml"]"#).unwrap();
+        let err = load(&dir.join("loop.toml")).unwrap_err().to_string();
+        assert!(err.contains("cycle"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn setting_equivalence() {
+        assert!(same_setting("0.5", ".50"));
+        assert!(same_setting("1", "1.0"));
+        assert!(!same_setting("1", "0"));
+        assert!(same_setting("hostname", "hostname"));
+        assert!(!same_setting("hostname", "off"));
+    }
+
+    #[test]
+    fn every_builtin_profile_is_valid() {
+        for (name, _) in profiles::ALL {
+            let d = load_str(
+                &format!("extends = [\"droidstate:{name}\"]"),
+                "wrapper.toml",
+                Path::new("."),
+            )
+            .unwrap_or_else(|e| panic!("profile {name}: {e:#}"));
+            assert!(!d.is_empty(), "profile {name} is empty");
+        }
+    }
+}

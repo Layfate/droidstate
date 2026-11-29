@@ -1,0 +1,720 @@
+//! Diff a [`Desired`] state against a live device. Each [`Change`] carries
+//! the actions that make it happen *and* the actions that undo it, computed
+//! from what was on the device at plan time.
+
+use crate::android::{
+    Action, DeviceInfo, Namespace, PkgState, Source, Target, glob_match, role_alias,
+};
+use crate::config::{Desired, SettingWant, WantPkg, same_setting};
+use anyhow::Result;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Install,
+    Package,
+    Setting,
+    Permission,
+    Appop,
+    Role,
+}
+
+impl Kind {
+    /// "1 install", "3 settings", ...
+    pub fn count(self, n: usize) -> String {
+        let (one, many) = match self {
+            Kind::Install => ("app install", "app installs"),
+            Kind::Package => ("package", "packages"),
+            Kind::Setting => ("setting", "settings"),
+            Kind::Permission => ("permission", "permissions"),
+            Kind::Appop => ("app-op", "app-ops"),
+            Kind::Role => ("default app", "default apps"),
+        };
+        format!("{n} {}", if n == 1 { one } else { many })
+    }
+
+    pub fn heading(self) -> &'static str {
+        match self {
+            Kind::Install => "apps to install",
+            Kind::Package => "packages",
+            Kind::Setting => "settings",
+            Kind::Permission => "permissions",
+            Kind::Appop => "app-ops",
+            Kind::Role => "default apps",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Change {
+    pub kind: Kind,
+    pub subject: String,
+    pub from: String,
+    pub to: String,
+    pub actions: Vec<Action>,
+    pub undo: Vec<Action>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Plan {
+    pub device: DeviceInfo,
+    pub changes: Vec<Change>,
+    /// Things that were skipped or can't be done; informational.
+    pub notes: Vec<String>,
+    /// Problems that make `apply` refuse to run (overridable with --force).
+    pub blockers: Vec<String>,
+}
+
+impl Plan {
+    pub fn is_clean(&self) -> bool {
+        self.changes.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlanOptions {
+    /// Allow touching packages on the critical list and ignore device guards.
+    pub force: bool,
+}
+
+/// Packages whose removal or disabling can leave a phone unusable (or cut
+/// off adb, which droidstate itself needs).
+pub const CRITICAL: &[(&str, &str)] = &[
+    ("android", "the Android framework"),
+    (
+        "com.android.systemui",
+        "status bar, navigation and lock screen",
+    ),
+    ("com.android.settings", "the Settings app"),
+    ("com.android.shell", "adb shell, which droidstate needs"),
+    ("com.android.phone", "calls and mobile data"),
+    ("com.android.server.telecom", "call routing"),
+    ("com.android.providers.settings", "settings storage"),
+    ("com.android.providers.telephony", "SMS and APN storage"),
+    ("com.android.providers.contacts", "contacts storage"),
+    ("com.android.providers.media", "media storage"),
+    ("com.google.android.providers.media.module", "media storage"),
+    ("com.android.externalstorage", "file storage access"),
+    ("com.android.permissioncontroller", "permission prompts"),
+    (
+        "com.google.android.permissioncontroller",
+        "permission prompts",
+    ),
+    ("com.android.packageinstaller", "app installs"),
+    ("com.google.android.packageinstaller", "app installs"),
+    ("com.android.networkstack", "networking"),
+    ("com.google.android.networkstack", "networking"),
+    ("com.android.bluetooth", "Bluetooth"),
+    ("com.android.nfc", "NFC"),
+    ("com.android.se", "secure element (payments)"),
+    ("com.android.inputmethod.latin", "the default keyboard"),
+    (
+        "com.google.android.inputmethod.latin",
+        "the default keyboard (Gboard)",
+    ),
+    ("com.android.launcher3", "the home screen"),
+    ("com.google.android.apps.nexuslauncher", "the home screen"),
+    ("com.sec.android.app.launcher", "the home screen"),
+    ("com.samsung.android.honeyboard", "the default keyboard"),
+    (
+        "com.google.android.gms",
+        "Google Play services (breaks most Google apps)",
+    ),
+    ("com.google.android.gsf", "Google services framework"),
+    ("com.android.vending", "the Play Store (app updates)"),
+    ("com.android.webview", "WebView (many apps render with it)"),
+    (
+        "com.google.android.webview",
+        "WebView (many apps render with it)",
+    ),
+    (
+        "com.google.android.trichromelibrary",
+        "the WebView/Chrome shared library",
+    ),
+    ("com.android.documentsui", "the system file picker"),
+    ("com.google.android.documentsui", "the system file picker"),
+    (
+        "com.android.intentresolver",
+        "the share sheet and app chooser",
+    ),
+    (
+        "com.android.credentialmanager",
+        "passkeys and saved passwords",
+    ),
+    ("com.android.keychain", "certificate storage"),
+    ("com.android.location.fused", "location"),
+    ("com.android.inputdevices", "keyboard layouts"),
+    ("com.android.mms.service", "MMS"),
+    ("com.android.carrierconfig", "carrier configuration"),
+    ("com.android.cellbroadcastreceiver", "emergency alerts"),
+    (
+        "com.google.android.cellbroadcastreceiver",
+        "emergency alerts",
+    ),
+    ("com.android.cellbroadcastservice", "emergency alerts"),
+    (
+        "com.google.android.cellbroadcastservice",
+        "emergency alerts",
+    ),
+    ("com.android.emergency", "emergency information"),
+    ("com.android.ext.services", "core system services"),
+    ("com.google.android.ext.services", "core system services"),
+    ("com.android.wifi.resources", "Wi-Fi"),
+    ("com.google.android.wifi.resources", "Wi-Fi"),
+    ("com.android.connectivity.resources", "networking"),
+    ("com.google.android.connectivity.resources", "networking"),
+    (
+        "com.android.server.deviceconfig.resources",
+        "core system services",
+    ),
+    (
+        "com.google.android.modulemetadata",
+        "system update metadata",
+    ),
+    ("com.android.devicelockcontroller", "device lock"),
+    ("com.android.storagemanager", "storage management"),
+];
+
+/// A single glob changing more packages than this blocks the plan.
+pub const MAX_GLOB_CHANGES: usize = 25;
+
+pub fn critical_reason(pkg: &str) -> Option<&'static str> {
+    if let Some((_, r)) = CRITICAL.iter().find(|(p, _)| *p == pkg) {
+        return Some(r);
+    }
+    // Families that are infrastructure no matter what they are called.
+    if pkg.contains("auto_generated_rro") || pkg.contains("auto_generated_characteristics_rro") {
+        return Some("a system resource overlay");
+    }
+    if pkg.starts_with("com.android.internal.")
+        || pkg.contains(".overlay.")
+        || pkg.ends_with(".overlay")
+    {
+        return Some("a system overlay");
+    }
+    if pkg.starts_with("com.android.providers.") || pkg.starts_with("com.google.android.providers.")
+    {
+        return Some("a system content provider");
+    }
+    None
+}
+
+fn target_state(w: WantPkg) -> PkgState {
+    match w {
+        WantPkg::Remove => PkgState::Removed,
+        WantPkg::Disable => PkgState::Disabled,
+        WantPkg::Enable => PkgState::Enabled,
+    }
+}
+
+/// Actions to move a package between states, and the actions that undo it.
+pub fn transition(pkg: &str, from: PkgState, to: PkgState) -> Option<(Vec<Action>, Vec<Action>)> {
+    use PkgState::*;
+    let p = || pkg.to_string();
+    let remove = || Action::RemoveForUser { package: p() };
+    let restore = || Action::RestoreForUser { package: p() };
+    let disable = || Action::Disable { package: p() };
+    let enable = || Action::Enable { package: p() };
+    Some(match (from, to) {
+        (a, b) if a == b => return None,
+        (Absent, _) | (_, Absent) => return None,
+        (Enabled, Removed) => (vec![remove()], vec![restore()]),
+        (Disabled, Removed) => (vec![remove()], vec![restore(), disable()]),
+        (Enabled, Disabled) => (vec![disable()], vec![enable()]),
+        (Removed, Disabled) => (vec![restore(), disable()], vec![remove()]),
+        (Disabled, Enabled) => (vec![enable()], vec![disable()]),
+        (Removed, Enabled) => (vec![restore(), enable()], vec![remove()]),
+        _ => return None,
+    })
+}
+
+fn show(v: Option<&String>) -> String {
+    match v {
+        Some(s) if s.is_empty() => "\"\"".into(),
+        Some(s) => s.clone(),
+        None => "(unset)".into(),
+    }
+}
+
+pub fn build(target: &dyn Target, desired: &Desired, opts: PlanOptions) -> Result<Plan> {
+    let device = target.info()?;
+    let mut plan = Plan {
+        device: device.clone(),
+        changes: Vec::new(),
+        notes: Vec::new(),
+        blockers: Vec::new(),
+    };
+    let block = |plan: &mut Plan, msg: String| {
+        if opts.force {
+            plan.notes.push(format!("forced: {msg}"));
+        } else {
+            plan.blockers.push(msg);
+        }
+    };
+
+    // ---- device guards
+    let g = &desired.device;
+    if let Some(m) = &g.manufacturer
+        && !m.eq_ignore_ascii_case(&device.manufacturer)
+    {
+        block(
+            &mut plan,
+            format!(
+                "profile is for manufacturer `{m}`, this device is `{}`",
+                device.manufacturer
+            ),
+        );
+    }
+    if !g.model.is_empty()
+        && !g
+            .model
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(&device.model))
+    {
+        block(
+            &mut plan,
+            format!(
+                "profile is for model {}, this device is `{}`",
+                g.model.join(" / "),
+                device.model
+            ),
+        );
+    }
+    if let Some(min) = g.min_sdk
+        && device.sdk < min
+    {
+        block(
+            &mut plan,
+            format!("profile needs SDK {min}+, device has {}", device.sdk),
+        );
+    }
+    if let Some(max) = g.max_sdk
+        && device.sdk > max
+    {
+        block(
+            &mut plan,
+            format!(
+                "profile supports up to SDK {max}, device has {}",
+                device.sdk
+            ),
+        );
+    }
+
+    let inv = target.packages()?;
+    let mut will_install: BTreeSet<String> = BTreeSet::new();
+    let mut will_exist: BTreeSet<String> = inv.installed.clone();
+
+    // ---- installs
+    for (pkg, ins) in &desired.install {
+        let state = inv.state(pkg);
+        let change = |from: &str, to: String, actions, undo| Change {
+            kind: Kind::Install,
+            subject: pkg.clone(),
+            from: from.into(),
+            to,
+            actions,
+            undo,
+            warning: None,
+        };
+        match state {
+            PkgState::Enabled => {}
+            PkgState::Disabled | PkgState::Removed => {
+                let (a, u) = transition(pkg, state, PkgState::Enabled).unwrap();
+                plan.changes
+                    .push(change(&state.to_string(), "enabled".into(), a, u));
+                will_exist.insert(pkg.clone());
+            }
+            PkgState::Absent => {
+                if ins.source == Source::Manual {
+                    plan.notes.push(format!(
+                        "{pkg} is not installed and is marked \"manual\"; install it yourself"
+                    ));
+                    continue;
+                }
+                let source = match &ins.source {
+                    Source::Apk { path } => {
+                        let full = ins.base_dir.join(path);
+                        if !full.is_file() {
+                            plan.blockers
+                                .push(format!("{pkg}: APK file {} not found", full.display()));
+                            continue;
+                        }
+                        Source::Apk {
+                            path: full.display().to_string(),
+                        }
+                    }
+                    s => s.clone(),
+                };
+                plan.changes.push(change(
+                    "absent",
+                    format!("installed from {}", ins.source),
+                    vec![Action::InstallApk {
+                        package: pkg.clone(),
+                        source,
+                    }],
+                    vec![Action::Uninstall {
+                        package: pkg.clone(),
+                    }],
+                ));
+                will_install.insert(pkg.clone());
+                will_exist.insert(pkg.clone());
+            }
+        }
+    }
+
+    // ---- package rules
+    // Per glob: packages it would change, and essential ones it skipped.
+    let mut glob_hits: BTreeMap<String, usize> = BTreeMap::new();
+    let mut glob_kept: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for pkg in &inv.known {
+        if desired.install.contains_key(pkg) {
+            continue;
+        }
+        let Some(rule) = desired.rule_for(pkg) else {
+            continue;
+        };
+        let from = inv.state(pkg);
+        let to = target_state(rule.want);
+        let Some((actions, undo)) = transition(pkg, from, to) else {
+            continue;
+        };
+        if rule.want != WantPkg::Enable
+            && let Some(reason) = critical_reason(pkg)
+        {
+            if rule.is_glob() {
+                glob_kept
+                    .entry(rule.pattern.clone())
+                    .or_default()
+                    .push(format!("{pkg} ({reason})"));
+                continue;
+            }
+            block(
+                &mut plan,
+                format!(
+                    "refusing to {} {pkg}: it is {reason}",
+                    if rule.want == WantPkg::Remove {
+                        "remove"
+                    } else {
+                        "disable"
+                    }
+                ),
+            );
+            if !opts.force {
+                continue;
+            }
+        }
+        let third_party_removal = rule.want == WantPkg::Remove && inv.third_party.contains(pkg);
+        let warning = third_party_removal.then(|| {
+            "an app you installed: removing deletes its APK (data is kept), so undo              can't bring it back; reinstall it instead"
+                .to_string()
+        });
+        let undo = if third_party_removal {
+            Vec::new()
+        } else {
+            undo
+        };
+        // Disabled apps are still installed (permissions and app-ops apply);
+        // removed ones are not.
+        if to == PkgState::Removed {
+            will_exist.remove(pkg);
+        } else {
+            will_exist.insert(pkg.clone());
+        }
+        if rule.is_glob() {
+            *glob_hits.entry(rule.pattern.clone()).or_default() += 1;
+        }
+        plan.changes.push(Change {
+            kind: Kind::Package,
+            subject: pkg.clone(),
+            from: from.to_string(),
+            to: to.to_string(),
+            actions,
+            undo,
+            warning,
+        });
+    }
+    for (pattern, kept) in &glob_kept {
+        let shown: Vec<&str> = kept.iter().take(4).map(String::as_str).collect();
+        let more = kept.len().saturating_sub(shown.len());
+        plan.notes.push(format!(
+            "`{pattern}` left {} essential package(s) alone: {}{}",
+            kept.len(),
+            shown.join(", "),
+            if more > 0 {
+                format!(", and {more} more")
+            } else {
+                String::new()
+            }
+        ));
+    }
+    for (pattern, n) in &glob_hits {
+        if *n > MAX_GLOB_CHANGES {
+            block(
+                &mut plan,
+                format!(
+                    "`{pattern}` would change {n} packages, which is almost certainly too broad; \
+                 list the packages you mean (or pass --force)"
+                ),
+            );
+        }
+    }
+    if !plan.blockers.is_empty() && !opts.force {
+        // Don't show 100 package lines under a blocked plan.
+        let broad: Vec<&String> = glob_hits
+            .iter()
+            .filter(|(_, n)| **n > MAX_GLOB_CHANGES)
+            .map(|(p, _)| p)
+            .collect();
+        plan.changes.retain(|c| {
+            c.kind != Kind::Package
+                || desired
+                    .rule_for(&c.subject)
+                    .is_none_or(|r| !broad.contains(&&r.pattern))
+        });
+    }
+    for rule in &desired.package_rules {
+        let hit = inv.known.iter().any(|p| glob_match(&rule.pattern, p));
+        if !hit {
+            plan.notes.push(format!(
+                "{}: no such package on this device ({})",
+                rule.pattern, rule.origin
+            ));
+        }
+    }
+
+    // ---- settings
+    let mut current: BTreeMap<Namespace, BTreeMap<String, String>> = BTreeMap::new();
+    for (ns, _) in desired.settings.keys() {
+        if !current.contains_key(ns) {
+            current.insert(*ns, target.settings(*ns)?);
+        }
+    }
+    for ((ns, key), want) in &desired.settings {
+        let cur = current[ns].get(key);
+        let subject = format!("{ns}/{key}");
+        let (to, actions, undo) = match want {
+            SettingWant::Put(v) => {
+                if cur.is_some_and(|c| same_setting(c, v)) {
+                    continue;
+                }
+                let undo = match cur {
+                    Some(old) => Action::PutSetting {
+                        namespace: *ns,
+                        key: key.clone(),
+                        value: old.clone(),
+                    },
+                    None => Action::DeleteSetting {
+                        namespace: *ns,
+                        key: key.clone(),
+                    },
+                };
+                (
+                    v.clone(),
+                    vec![Action::PutSetting {
+                        namespace: *ns,
+                        key: key.clone(),
+                        value: v.clone(),
+                    }],
+                    vec![undo],
+                )
+            }
+            SettingWant::Unset => {
+                let Some(old) = cur else { continue };
+                (
+                    "(unset)".to_string(),
+                    vec![Action::DeleteSetting {
+                        namespace: *ns,
+                        key: key.clone(),
+                    }],
+                    vec![Action::PutSetting {
+                        namespace: *ns,
+                        key: key.clone(),
+                        value: old.clone(),
+                    }],
+                )
+            }
+        };
+        plan.changes.push(Change {
+            kind: Kind::Setting,
+            subject,
+            from: show(cur),
+            to: if to.is_empty() { "\"\"".into() } else { to },
+            actions,
+            undo,
+            warning: None,
+        });
+    }
+
+    // ---- permissions
+    let mut by_pkg: BTreeMap<&str, Vec<(&str, bool)>> = BTreeMap::new();
+    for ((pkg, perm), granted) in &desired.permissions {
+        by_pkg.entry(pkg).or_default().push((perm, *granted));
+    }
+    for (pkg, perms) in by_pkg {
+        if will_install.contains(pkg) {
+            // Fresh installs start with nothing granted.
+            for (perm, granted) in perms.into_iter().filter(|(_, g)| *g) {
+                plan.changes
+                    .push(perm_change(pkg, perm, "(new install)", granted));
+            }
+            continue;
+        }
+        if !will_exist.contains(pkg) {
+            plan.notes
+                .push(format!("permissions for {pkg}: not installed, skipped"));
+            continue;
+        }
+        let Some(state) = target.permissions(pkg)? else {
+            plan.notes
+                .push(format!("permissions for {pkg}: package not found, skipped"));
+            continue;
+        };
+        for (perm, want) in perms {
+            if !state.requested.contains(perm) {
+                plan.notes
+                    .push(format!("{pkg} does not request {perm}, skipped"));
+                continue;
+            }
+            let cur = state.is_granted(perm);
+            if cur != want {
+                plan.changes.push(perm_change(
+                    pkg,
+                    perm,
+                    if cur { "granted" } else { "denied" },
+                    want,
+                ));
+            }
+        }
+    }
+
+    // ---- app-ops
+    for ((pkg, op), mode) in &desired.appops {
+        let cur = if will_install.contains(pkg) {
+            "default".to_string()
+        } else if !will_exist.contains(pkg) {
+            plan.notes
+                .push(format!("app-op {op} for {pkg}: not installed, skipped"));
+            continue;
+        } else {
+            match target.appop(pkg, op) {
+                Ok(m) => m,
+                Err(e) => {
+                    plan.blockers.push(format!("{e:#}"));
+                    continue;
+                }
+            }
+        };
+        if &cur == mode {
+            continue;
+        }
+        plan.changes.push(Change {
+            kind: Kind::Appop,
+            subject: format!("{pkg} {op}"),
+            from: cur.clone(),
+            to: mode.clone(),
+            actions: vec![Action::SetAppop {
+                package: pkg.clone(),
+                op: op.clone(),
+                mode: mode.clone(),
+            }],
+            undo: vec![Action::SetAppop {
+                package: pkg.clone(),
+                op: op.clone(),
+                mode: cur,
+            }],
+            warning: None,
+        });
+    }
+
+    // ---- roles
+    for (role, pkg) in &desired.roles {
+        if !will_exist.contains(pkg) {
+            plan.notes.push(format!(
+                "can't make {pkg} the {} app: it is not installed",
+                role_alias(role)
+            ));
+            continue;
+        }
+        let holders = match target.role_holders(role) {
+            Ok(h) => h,
+            Err(e) => {
+                plan.blockers.push(format!("{e:#}"));
+                continue;
+            }
+        };
+        if holders.iter().any(|h| h == pkg) {
+            continue;
+        }
+        let undo = match holders.first() {
+            Some(old) => Action::AddRoleHolder {
+                role: role.clone(),
+                package: old.clone(),
+            },
+            None => Action::RemoveRoleHolder {
+                role: role.clone(),
+                package: pkg.clone(),
+            },
+        };
+        plan.changes.push(Change {
+            kind: Kind::Role,
+            subject: role_alias(role).to_string(),
+            from: holders.first().cloned().unwrap_or_else(|| "(none)".into()),
+            to: pkg.clone(),
+            actions: vec![Action::AddRoleHolder {
+                role: role.clone(),
+                package: pkg.clone(),
+            }],
+            undo: vec![undo],
+            warning: None,
+        });
+    }
+
+    Ok(plan)
+}
+
+fn perm_change(pkg: &str, perm: &str, from: &str, granted: bool) -> Change {
+    let (p, n) = (pkg.to_string(), perm.to_string());
+    let (act, undo) = if granted {
+        (
+            Action::Grant {
+                package: p.clone(),
+                permission: n.clone(),
+            },
+            Action::Revoke {
+                package: p,
+                permission: n,
+            },
+        )
+    } else {
+        (
+            Action::Revoke {
+                package: p.clone(),
+                permission: n.clone(),
+            },
+            Action::Grant {
+                package: p,
+                permission: n,
+            },
+        )
+    };
+    Change {
+        kind: Kind::Permission,
+        subject: format!(
+            "{pkg} {}",
+            perm.strip_prefix("android.permission.").unwrap_or(perm)
+        ),
+        from: from.into(),
+        to: if granted { "granted" } else { "denied" }.into(),
+        actions: vec![act],
+        undo: if from == "(new install)" {
+            vec![]
+        } else {
+            vec![undo]
+        },
+        warning: None,
+    }
+}

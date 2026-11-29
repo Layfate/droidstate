@@ -1,0 +1,31 @@
+# Exercised by tests/e2e.sh on a stock API 35 google_apis emulator.
+# Touches every kind of state droidstate manages.
+extends = ["droidstate:fast-animations", "droidstate:private-dns-quad9"]
+
+[device]
+min_sdk = 30
+
+[packages]
+remove = ["com.google.android.apps.youtube.music", "com.google.android.apps.messaging.*"]
+disable = ["com.google.android.youtube", "com.google.android.apps.tachyon"]
+enable = ["com.android.chrome"]
+
+[install]
+"acr.browser.lightning" = "fdroid"
+"de.markusfisch.android.binaryeye" = "fdroid"
+
+[settings.system]
+screen_off_timeout = 120000
+
+[permissions."de.markusfisch.android.binaryeye"]
+grant = ["CAMERA"]
+
+[permissions."com.android.chrome"]
+grant = ["CAMERA"]
+revoke = ["ACCESS_FINE_LOCATION"]
+
+[appops."com.google.android.youtube"]
+RUN_IN_BACKGROUND = "ignore"
+
+[roles]
+browser = "acr.browser.lightning"

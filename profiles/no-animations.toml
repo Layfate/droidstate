@@ -1,0 +1,8 @@
+[profile]
+name = "no-animations"
+description = "Turn system animations off entirely (also good for UI test devices)"
+
+[settings.global]
+window_animation_scale = 0
+transition_animation_scale = 0
+animator_duration_scale = 0
