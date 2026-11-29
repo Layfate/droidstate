@@ -15,8 +15,22 @@ step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 step "device"
 "$DS" devices
 
+step "wait for the device to settle"
+# A freshly booted emulator keeps changing itself for a while (setup wizard
+# hands over to the launcher, NFC and other services get toggled). Wait
+# until two captures 20 seconds apart agree before taking the baseline.
+"$DS" capture -o "$WORK/prev.toml"
+settled=""
+for _ in $(seq 1 30); do
+  sleep 20
+  "$DS" capture -o "$WORK/before.toml" --overwrite 2>/dev/null
+  if cmp -s "$WORK/prev.toml" "$WORK/before.toml"; then settled=1; break; fi
+  diff "$WORK/prev.toml" "$WORK/before.toml" | grep '^[<>]' || true
+  cp "$WORK/before.toml" "$WORK/prev.toml"
+done
+[ -n "$settled" ] || { echo "device never settled" >&2; exit 1; }
+
 step "capture baseline"
-"$DS" capture -o "$WORK/before.toml"
 "$DS" -f "$WORK/before.toml" drift
 
 step "plan"
