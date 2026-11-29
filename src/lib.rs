@@ -9,6 +9,7 @@ pub mod android;
 pub mod apk;
 pub mod apply;
 pub mod capture;
+pub mod compare;
 pub mod config;
 pub mod fetch;
 pub mod plan;

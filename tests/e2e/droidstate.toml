@@ -13,6 +13,7 @@ enable = ["com.android.chrome"]
 [install]
 "acr.browser.lightning" = "fdroid"
 "de.markusfisch.android.binaryeye" = "fdroid"
+"rkr.simplekeyboard.inputmethod" = "fdroid"
 # Local test APKs, checked against their pinned signer before install;
 # the second is a base APK plus a density split (installed in one session).
 "dev.droidstate.fixture.plain" = { apk = "../fixtures/apk/plain.apk", cert = "3f1c7ffbfc802f79250bc6a7ac432361eff88ebd9bf30674e896719ac5ed1216" }
@@ -44,3 +45,14 @@ dark_mode = "on"
 # exemption has no undo step: uninstalling the app drops it).
 [battery]
 unrestricted = ["com.android.chrome", "acr.browser.lightning"]
+
+# A keyboard this profile installs: its input method is looked up after the
+# install, and undo puts the old keyboard back before uninstalling it.
+[input]
+keyboard = "rkr.simplekeyboard.inputmethod"
+
+[notifications]
+do_not_disturb = "priority"
+access = ["com.google.android.contacts"]
+no_access = ["com.google.android.apps.nexuslauncher"]
+dnd_access = ["com.android.chrome"]

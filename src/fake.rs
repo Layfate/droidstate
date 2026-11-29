@@ -3,7 +3,8 @@
 //! plan → apply → drift → undo without hardware.
 
 use crate::android::{
-    Action, DeviceInfo, Namespace, PackageInventory, PkgPermissions, PowerWhitelist, Source, Target,
+    Action, DeviceInfo, InputMethods, Namespace, Notifications, PackageInventory, PkgPermissions,
+    PowerWhitelist, Source, Target, component_package,
 };
 use crate::fetch::{Installed, Installer};
 use anyhow::{Result, bail};
@@ -22,6 +23,21 @@ pub struct State {
     pub roles: BTreeMap<String, Vec<String>>,
     pub night_mode: String,
     pub power: PowerWhitelist,
+    pub ime_default: Option<String>,
+    pub ime_enabled: BTreeSet<String>,
+    /// Input methods each app ships, installed or not.
+    pub ime_services: Vec<String>,
+    pub dnd: String,
+    pub listeners: BTreeSet<String>,
+    /// Notification listeners each app ships, installed or not.
+    pub listener_services: Vec<String>,
+    pub dnd_access: BTreeSet<String>,
+}
+
+impl State {
+    fn installed(&self, p: &str) -> bool {
+        (self.system.contains(p) || self.user_apps.contains(p)) && !self.removed.contains(p)
+    }
 }
 
 pub struct FakeDevice {
@@ -41,6 +57,7 @@ impl FakeDevice {
             "com.android.settings",
             "com.android.shell",
             "com.android.chrome",
+            "com.android.inputmethod.latin",
             "com.google.android.youtube",
             "com.google.android.apps.tachyon",
             "com.facebook.appmanager",
@@ -88,6 +105,23 @@ impl FakeDevice {
         s.night_mode = "no".into();
         s.power.system.insert("com.android.shell".into());
         s.power.user.insert("org.example.notes".into());
+        let latin = "com.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME";
+        s.ime_default = Some(latin.into());
+        s.ime_enabled.insert(latin.into());
+        s.ime_services = vec![
+            latin.into(),
+            "org.example.notes/org.example.notes.DictationIME".into(),
+            "org.example.notes/org.example.notes.HandwritingIME".into(),
+            "org.fossify.keyboard/org.fossify.keyboard.Ime".into(),
+        ];
+        s.dnd = "off".into();
+        s.listener_services = vec![
+            "com.android.chrome/org.chromium.Listener".into(),
+            "org.example.notes/org.example.notes.Listener".into(),
+            "org.fossify.keyboard/org.fossify.keyboard.Listener".into(),
+        ];
+        s.listeners
+            .insert("com.android.chrome/org.chromium.Listener".into());
         Self {
             info: DeviceInfo {
                 serial: "fake-1".into(),
@@ -176,6 +210,35 @@ impl Target for FakeDevice {
         Ok(self.state.borrow().power.clone())
     }
 
+    fn input_methods(&self) -> Result<InputMethods> {
+        let s = self.state.borrow();
+        Ok(InputMethods {
+            default: s.ime_default.clone(),
+            enabled: s.ime_enabled.clone(),
+            available: s
+                .ime_services
+                .iter()
+                .filter(|c| s.installed(component_package(c)))
+                .cloned()
+                .collect(),
+        })
+    }
+
+    fn notifications(&self) -> Result<Notifications> {
+        let s = self.state.borrow();
+        Ok(Notifications {
+            dnd: s.dnd.clone(),
+            listeners: s.listeners.clone(),
+            listener_services: s
+                .listener_services
+                .iter()
+                .filter(|c| s.installed(component_package(c)))
+                .cloned()
+                .collect(),
+            dnd_access: s.dnd_access.clone(),
+        })
+    }
+
     fn run(&self, action: &Action) -> Result<()> {
         let desc = action.describe();
         if let Some(f) = self.fail_on.borrow().as_deref()
@@ -222,6 +285,16 @@ impl Target for FakeDevice {
                 }
                 s.perms.remove(package);
                 s.power.user.remove(package);
+                // Android forgets everything granted to an uninstalled app.
+                s.listeners.retain(|c| component_package(c) != package);
+                s.dnd_access.remove(package);
+                s.ime_enabled.retain(|c| component_package(c) != package);
+                if s.ime_default
+                    .as_deref()
+                    .is_some_and(|d| component_package(d) == package)
+                {
+                    s.ime_default = s.ime_enabled.iter().next().cloned();
+                }
             }
             Action::PutSetting {
                 namespace,
@@ -275,6 +348,31 @@ impl Target for FakeDevice {
             }
             Action::BatteryOptimize { package } => {
                 s.power.user.remove(package);
+            }
+            Action::SetKeyboard { ime } => {
+                let known = s.ime_services.contains(ime) && s.installed(component_package(ime));
+                if !known {
+                    bail!("Unknown input method {ime} cannot be enabled for user #0");
+                }
+                s.ime_enabled.insert(ime.clone());
+                s.ime_default = Some(ime.clone());
+            }
+            Action::DisableKeyboard { ime } => {
+                s.ime_enabled.remove(ime);
+            }
+            Action::SetDnd { mode } => s.dnd = mode.clone(),
+            // Like the real command, these accept anything.
+            Action::AllowListener { component } => {
+                s.listeners.insert(component.clone());
+            }
+            Action::DisallowListener { component } => {
+                s.listeners.remove(component);
+            }
+            Action::AllowDndAccess { package } => {
+                s.dnd_access.insert(package.clone());
+            }
+            Action::DisallowDndAccess { package } => {
+                s.dnd_access.remove(package);
             }
             Action::InstallApk { .. } => bail!("use install()"),
         }
@@ -578,7 +676,7 @@ optimized = [\"com.android.shell\"]",
         assert!(
             glob.notes
                 .iter()
-                .any(|n| n.contains("left 3 essential package(s) alone")),
+                .any(|n| n.contains("left 4 essential package(s) alone")),
             "{:?}",
             glob.notes
         );
@@ -871,6 +969,7 @@ optimized = [\"com.android.shell\"]",
             &dev,
             &capture::Options {
                 all_settings: false,
+                portable: false,
                 on_fdroid: None,
             },
         )
@@ -890,6 +989,7 @@ optimized = [\"com.android.shell\"]",
             &dev,
             &capture::Options {
                 all_settings: true,
+                portable: false,
                 on_fdroid: Some(&|p| p == "org.example.notes"),
             },
         )
@@ -928,5 +1028,339 @@ optimized = [\"com.android.shell\"]",
         assert_eq!(dev.log.borrow().len(), ran_before, "nothing should run");
         assert!(stale.undone);
         assert_eq!(dev.snapshot(), before);
+    }
+
+    const INPUT_AND_NOTIFICATIONS: &str = r#"
+        [install]
+        "org.fossify.keyboard" = "fdroid"
+
+        [input]
+        keyboard = "org.fossify.keyboard"
+
+        [notifications]
+        do_not_disturb = "priority"
+        access = ["org.example.notes", "org.fossify.keyboard"]
+        no_access = ["com.android.chrome"]
+        dnd_access = ["com.android.chrome", "org.fossify.keyboard"]
+    "#;
+
+    #[test]
+    fn keyboard_and_notifications_apply_and_undo() {
+        let dev = FakeDevice::new();
+        let before = dev.snapshot();
+        let want = desired(INPUT_AND_NOTIFICATIONS);
+        let p = plan::build(&dev, &want, PlanOptions::default()).unwrap();
+        assert!(p.blockers.is_empty(), "{:?}", p.blockers);
+        let rows: Vec<(Kind, &str, &str, &str)> = p
+            .changes
+            .iter()
+            .filter(|c| c.kind != Kind::Install)
+            .map(|c| (c.kind, c.subject.as_str(), c.from.as_str(), c.to.as_str()))
+            .collect();
+        use Kind::*;
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    Keyboard,
+                    "keyboard",
+                    "com.android.inputmethod.latin/.LatinIME",
+                    "org.fossify.keyboard (new install)"
+                ),
+                (Notifications, "do not disturb", "off", "priority"),
+                (
+                    Notifications,
+                    "com.android.chrome notification access",
+                    "allowed",
+                    "not allowed"
+                ),
+                (
+                    Notifications,
+                    "org.example.notes notification access",
+                    "not allowed",
+                    "allowed"
+                ),
+                (
+                    Notifications,
+                    "org.fossify.keyboard notification access",
+                    "(new install)",
+                    "allowed"
+                ),
+                (
+                    Notifications,
+                    "com.android.chrome Do Not Disturb access",
+                    "not allowed",
+                    "allowed"
+                ),
+                (
+                    Notifications,
+                    "org.fossify.keyboard Do Not Disturb access",
+                    "(new install)",
+                    "allowed"
+                ),
+            ]
+        );
+
+        let (store, dir) = temp_store("input");
+        let mut snap = store.create(&dev.info, "test.toml").unwrap();
+        let report =
+            apply::apply(&dev, &FakeInstaller, &p, Some(&store), &mut snap, |_| {}).unwrap();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        let s = dev.snapshot();
+        // Resolved after the install, from the app's own input method.
+        assert_eq!(
+            s.ime_default.as_deref(),
+            Some("org.fossify.keyboard/org.fossify.keyboard.Ime")
+        );
+        assert!(
+            s.listeners
+                .contains("org.fossify.keyboard/org.fossify.keyboard.Listener")
+        );
+        assert!(
+            plan::build(&dev, &want, PlanOptions::default())
+                .unwrap()
+                .is_clean()
+        );
+
+        let mut stored = store.latest_active(&dev.info).unwrap().unwrap();
+        let r = apply::undo(&dev, &mut stored, Some(&store), |_, _| {}).unwrap();
+        assert!(r.failed.is_empty(), "{:?}", r.failed);
+        let after = dev.snapshot();
+        assert_eq!(after.ime_default, before.ime_default);
+        assert_eq!(after.ime_enabled, before.ime_enabled);
+        assert_eq!(after.dnd, before.dnd);
+        assert_eq!(after.listeners, before.listeners);
+        assert_eq!(after.dnd_access, before.dnd_access);
+        assert_eq!(after.user_apps, before.user_apps);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn keyboard_problems_block_or_skip() {
+        let dev = FakeDevice::new();
+        // Two input methods: the profile has to say which.
+        let p = plan::build(
+            &dev,
+            &desired("[input]\nkeyboard = \"org.example.notes\""),
+            PlanOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            p.blockers
+                .iter()
+                .any(|b| b.contains("several input methods")
+                    && b.contains("org.example.notes/.DictationIME")),
+            "{:?}",
+            p.blockers
+        );
+        // Naming one works, and undo also takes it out of the enabled list.
+        let p = plan::build(
+            &dev,
+            &desired("[input]\nkeyboard = \"org.example.notes/.HandwritingIME\""),
+            PlanOptions::default(),
+        )
+        .unwrap();
+        assert!(p.blockers.is_empty(), "{:?}", p.blockers);
+        assert_eq!(
+            p.changes[0].undo,
+            vec![
+                Action::SetKeyboard {
+                    ime: "com.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME"
+                        .into()
+                },
+                Action::DisableKeyboard {
+                    ime: "org.example.notes/org.example.notes.HandwritingIME".into()
+                },
+            ]
+        );
+        // Not a keyboard at all.
+        let p = plan::build(
+            &dev,
+            &desired("[input]\nkeyboard = \"com.android.chrome\""),
+            PlanOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            p.blockers.iter().any(|b| b.contains("not a keyboard")),
+            "{:?}",
+            p.blockers
+        );
+        // Not installed: a note, like roles.
+        let p = plan::build(
+            &dev,
+            &desired("[input]\nkeyboard = \"org.nowhere\""),
+            PlanOptions::default(),
+        )
+        .unwrap();
+        assert!(p.is_clean() && p.blockers.is_empty());
+        assert!(p.notes.iter().any(|n| n.contains("not installed")));
+        // Already the keyboard, named by package: nothing to do.
+        let p = plan::build(
+            &dev,
+            &desired("[input]\nkeyboard = \"com.android.inputmethod.latin\""),
+            PlanOptions::default(),
+        )
+        .unwrap();
+        assert!(p.is_clean(), "{:#?}", p.changes);
+    }
+
+    #[test]
+    fn portable_capture_has_no_device_guard() {
+        let dev = FakeDevice::new();
+        let text = capture::capture(
+            &dev,
+            &capture::Options {
+                all_settings: false,
+                portable: true,
+                on_fdroid: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            !text.contains(
+                "
+[device]"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("[input]") && text.contains("[notifications]"),
+            "{text}"
+        );
+        // It still replays cleanly on the phone it came from...
+        let d = desired(&text);
+        assert!(d.device.manufacturer.is_none() && d.device.model.is_empty());
+        let p = plan::build(&dev, &d, PlanOptions::default()).unwrap();
+        assert!(p.is_clean() && p.blockers.is_empty(), "{:#?}", p.changes);
+        // ...and isn't blocked on a different one.
+        let mut other = FakeDevice::new();
+        other.info.manufacturer = "Google".into();
+        other.info.model = "Pixel 8".into();
+        let p = plan::build(&other, &d, PlanOptions::default()).unwrap();
+        assert!(p.blockers.is_empty(), "{:?}", p.blockers);
+    }
+
+    fn diff_rows(c: &crate::compare::Comparison) -> Vec<(&str, &str, &str)> {
+        c.differ
+            .iter()
+            .map(|r| {
+                (
+                    r.subject.as_str(),
+                    r.a.as_deref().unwrap(),
+                    r.b.as_deref().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn compare_two_devices() {
+        use crate::compare::{self, Side};
+        let a = FakeDevice::new();
+        let b = FakeDevice::new();
+        let same = compare::compare(
+            &Side::device(&a).unwrap(),
+            &Side::device(&b).unwrap(),
+            false,
+        )
+        .unwrap();
+        assert!(same.is_same(), "{same:#?}");
+
+        b.run(&Action::Disable {
+            package: "com.google.android.youtube".into(),
+        })
+        .unwrap();
+        b.run(&Action::SetNightMode { mode: "yes".into() }).unwrap();
+        b.run(&Action::SetDnd {
+            mode: "alarms".into(),
+        })
+        .unwrap();
+        b.run(&Action::PutSetting {
+            namespace: Namespace::Global,
+            key: "window_animation_scale".into(),
+            value: "0.5".into(),
+        })
+        .unwrap();
+        // Equal numbers spelled differently are the same setting.
+        b.run(&Action::PutSetting {
+            namespace: Namespace::Global,
+            key: "animator_duration_scale".into(),
+            value: "1".into(),
+        })
+        .unwrap();
+        let c = compare::compare(
+            &Side::device(&a).unwrap(),
+            &Side::device(&b).unwrap(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            diff_rows(&c),
+            vec![
+                ("com.google.android.youtube", "enabled", "disabled"),
+                ("global/window_animation_scale", "1.0", "0.5"),
+                ("dark mode", "off", "on"),
+                ("do not disturb", "off", "alarms"),
+            ]
+        );
+        assert!(c.only_a.is_empty() && c.only_b.is_empty());
+        assert!(!c.is_same());
+    }
+
+    #[test]
+    fn compare_profiles_with_devices_and_each_other() {
+        use crate::compare::{self, Side};
+        let dev = FakeDevice::new();
+        // Only what the profile mentions counts, globs are expanded against
+        // the device, and per-app rows for apps the device lacks are folded
+        // into the install row.
+        let profile = desired(
+            r#"
+            [packages]
+            disable = ["com.facebook.*"]
+            [install]
+            "org.fossify.gallery" = "fdroid"
+            [settings.global]
+            window_animation_scale = 0.5
+            [battery]
+            unrestricted = ["org.fossify.gallery"]
+            [permissions."com.android.chrome"]
+            grant = ["CAMERA"]
+            "#,
+        );
+        let c = compare::compare(
+            &Side::profile(profile.clone(), "p.toml".into()),
+            &Side::device(&dev).unwrap(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            diff_rows(&c),
+            vec![
+                ("org.fossify.gallery", "installed", "not installed"),
+                ("com.facebook.appmanager", "disabled", "enabled"),
+                ("com.facebook.services", "disabled", "enabled"),
+                ("global/window_animation_scale", "0.5", "1.0"),
+                ("com.android.chrome CAMERA", "granted", "denied"),
+            ]
+        );
+        assert!(!c.only_b.is_empty() && !c.only_b_counts);
+        assert!(c.only_a.is_empty());
+
+        // Two profiles: what only one mentions is a difference too.
+        let c = compare::compare(
+            &Side::profile(profile, "p.toml".into()),
+            &Side::profile(
+                desired("[settings.global]\nwindow_animation_scale = \"0.50\""),
+                "q.toml".into(),
+            ),
+            false,
+        )
+        .unwrap();
+        assert!(c.differ.is_empty(), "{:#?}", c.differ);
+        assert_eq!(c.only_a.len(), 4);
+        assert!(c.only_a_counts && !c.is_same());
+        let text = compare::text(&c, false);
+        assert!(text.contains("only in A"), "{text}");
     }
 }

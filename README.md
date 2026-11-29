@@ -73,7 +73,7 @@ See every change, with the device's current value next to the new one.
 Only what differs is touched. `drift` exits `2` when an OTA or a factory reset undid your setup.
 
 **⏪ Undo for everything**<br>
-Packages, settings, permissions, app-ops, default apps, dark mode, battery. Journaled as it happens.
+Packages, settings, permissions, app-ops, default apps, dark mode, battery, keyboard, notifications. Journaled as it happens.
 
 **🧩 Composable profiles**<br>
 `extends` built-in or shared profiles; the last file to mention something wins.
@@ -87,8 +87,8 @@ F-Droid, local APKs (including splits) or pinned URLs. Each APK is inspected and
 **🛡️ Hard to brick**<br>
 Critical-package list, broad-glob guard, device and hardware guards, post-apply verification.
 
-**📸 Capture**<br>
-Write down a phone as it is today, then replay it on the next one.
+**📸 Capture and compare**<br>
+Write down a phone as it is today, replay it on the next one, and see exactly how two phones differ.
 
 **⚡ Fast, native adb**<br>
 Speaks the adb server protocol directly. A 40-app profile plans in about a second.
@@ -147,6 +147,10 @@ droidstate drift                        # later: still in sync?
 droidstate undo                         # changed your mind
 ```
 
+Moving to a new phone? `droidstate capture --portable -o phone.toml` on the old one,
+`droidstate -f phone.toml apply` on the new one, then `droidstate compare phone.toml`
+to see anything that didn't carry over.
+
 Prefer a clean slate? `droidstate init` writes a commented starter file.
 
 <details>
@@ -172,7 +176,8 @@ droidstate connect 192.168.1.20:41235       # the port on the Wireless debugging
 | `apply` | Make the device match the profile; shows the plan and asks first |
 | `drift` | Exit `0` in sync, `2` drifted, `1` blocked |
 | `undo` | Undo the most recent apply (`--list`, or a snapshot id) |
-| `capture` | Write a profile describing the device as it is now |
+| `capture` | Write a profile describing the device as it is now (`--portable` for other phones) |
+| `compare` | Show what differs between two devices, two profiles, or a device and a profile |
 | `validate` | Check a profile for mistakes without touching a device |
 | `init` | Write a commented starter `droidstate.toml` |
 | `profiles` | List built-in profiles, or print one |
@@ -195,8 +200,10 @@ One file describes the whole device. Every table is optional.
 | `[permissions]` | Runtime permission grants and revokes | `pm grant` / `pm revoke` |
 | `[appops]` | App-op modes | `cmd appops` |
 | `[roles]` | Default apps: browser, dialer, SMS, home, assistant | `cmd role` |
-| `[display]` | Dark mode *(next release)* | `cmd uimode` |
-| `[battery]` | Battery optimization exemptions *(next release)* | `cmd deviceidle` |
+| `[display]` | Dark mode | `cmd uimode` |
+| `[battery]` | Battery optimization exemptions | `cmd deviceidle` |
+| `[input]` | The default keyboard | `ime` |
+| `[notifications]` | Do Not Disturb, notification access, Do Not Disturb access | `cmd notification` |
 
 <details open>
 <summary><b>📄 Full example</b></summary>
@@ -253,6 +260,15 @@ dark_mode = "on"                        # on | off | auto
 [battery]
 unrestricted = ["org.thoughtcrime.securesms", "com.nextcloud.client"]  # exempt from battery optimization
 optimized = ["com.example.app"]                                         # back under battery optimization
+
+[input]
+keyboard = "dev.patrickgold.florisboard"   # a package, or "package/.Service" if it has several
+
+[notifications]
+do_not_disturb = "off"                             # off | priority | alarms | silence
+access = ["nodomain.freeyourgadget.gadgetbridge"]  # may read notifications (watches, KDE Connect)
+no_access = ["com.example.nosy"]
+dnd_access = ["com.example.bedtime"]               # may turn Do Not Disturb on and off
 ```
 
 </details>
@@ -313,6 +329,62 @@ deletes its APK (data is kept), so droidstate warns that undo can't reinstall it
 App Standby, which keeps messengers and sync apps alive. Apps the system image exempts
 can't be put back under optimization over adb, so the plan skips them with a note. To
 *restrict* an app instead, use `[appops."<pkg>"] RUN_ANY_IN_BACKGROUND = "ignore"`.
+
+</details>
+
+<details>
+<summary><b>⌨️ Keyboard and notifications</b></summary>
+
+<br>
+
+`keyboard` takes the app's package name; droidstate finds its input method, enables it
+and makes it the default (`ime enable` + `ime set`). It works for a keyboard the same
+profile installs: the input method is looked up right after the install. Undo restores
+the previous keyboard and disables the new one again if it wasn't enabled before.
+
+`access` is *notification access* (Settings › Notifications › Device & app notifications),
+which smartwatch apps, KDE Connect and automation tools need. `dnd_access` lets an app
+turn Do Not Disturb on and off (apps with notification access can do that anyway, so
+only other apps need it). `do_not_disturb` sets the mode itself; schedules and
+other apps can change it later, which `drift` will report.
+
+Per-channel notification settings (muting one kind of notification from one app) are
+not managed: Android has no supported way to change another app's channels over adb.
+
+</details>
+
+<details>
+<summary><b>🔀 Comparing</b></summary>
+
+<br>
+
+`compare` takes any two of: a profile file, a device serial, or `device` (the selected
+device, which is also the default for the second side).
+
+```console
+$ droidstate compare old-pixel.toml
+A old-pixel.toml
+B Pixel 9 · Android 16 (SDK 36)  4B021FDJH00XYZ
+
+different
+  apps to install
+    org.fossify.gallery                 installed                    not installed
+  settings
+    global/animator_duration_scale      0.5                          1.0
+  keyboard
+    keyboard                            dev.patrickgold.florisboard  com.google.android.inputmethod.latin
+
+14 more thing(s) on B that A doesn't mention (--all lists them)
+
+Compared: 3 differences (1 app install, 1 setting, 1 keyboard)
+```
+
+- **Two devices** compare everything `capture` records (`--all-settings` for every setting).
+- **A device and a profile** compare what the profile mentions, like `drift`, but side by
+  side and read-only. Globs are expanded against the device.
+- **Two profiles** also list what only one of them mentions.
+
+It exits `0` when the two sides match and `2` when they differ; `--json` prints the rows.
 
 </details>
 
@@ -414,7 +486,7 @@ stderr and real exit codes apart.
 <br>
 
 State is read with `cmd package`, `settings`, `dumpsys package`, `cmd appops`,
-`cmd role`, `cmd uimode` and `cmd deviceidle`. Each of those starts a process on the
+`cmd role`, `cmd uimode`, `cmd deviceidle`, `ime` and `cmd notification`. Each of those starts a process on the
 phone, so reads are batched: permissions for many apps come from one
 `dumpsys package packages`, and per-item reads (app-ops, roles, settings, package
 lists) run on several adb streams at once. A 40-app profile plans in about a second
@@ -433,7 +505,10 @@ phone ends up byte-for-byte where it started.
 - [x] Packages, installs, settings, permissions, app-ops and default apps
 - [x] Signed, inspected installs with signer pins and split APKs
 - [x] Dark mode and battery optimization
-- [ ] Default keyboard
+- [x] Default keyboard, Do Not Disturb and notification access
+- [x] `compare` for devices and profiles; portable captures
+- [ ] Android TV profiles (TV home screens are already on the critical list); Fire TV and
+      Quest once someone can test on the hardware
 - [ ] An on-device companion app (via Shizuku) so `apply` works without a computer
 - [ ] More state: `device_config` flags, quick settings tiles, wallpaper
 - [ ] A community profile index with per-model debloat lists

@@ -500,6 +500,190 @@ pub fn parse_power_whitelist(text: &str) -> PowerWhitelist {
     w
 }
 
+// ------------------------------------------------- components (keyboards, listeners)
+
+/// `pkg/Class` component names, as `ime` and `cmd notification` take them.
+/// `$` appears in nested class names.
+pub fn valid_component(s: &str) -> bool {
+    let Some((pkg, cls)) = s.split_once('/') else {
+        return false;
+    };
+    valid_package(pkg, false)
+        && all_chars(cls, |c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$')
+        })
+        && cls != "."
+}
+
+/// `pkg/.Cls` -> `pkg/pkg.Cls`, so short and long spellings compare equal.
+pub fn expand_component(c: &str) -> String {
+    match c.split_once('/') {
+        Some((pkg, cls)) if cls.starts_with('.') => format!("{pkg}/{pkg}{cls}"),
+        _ => c.to_string(),
+    }
+}
+
+/// `pkg/pkg.Cls` -> `pkg/.Cls`, for display.
+pub fn short_component(c: &str) -> String {
+    match c.split_once('/') {
+        Some((pkg, cls)) if cls.starts_with(&format!("{pkg}.")) => {
+            format!("{pkg}/{}", &cls[pkg.len()..])
+        }
+        _ => c.to_string(),
+    }
+}
+
+/// The package a component (or a bare package name) belongs to.
+pub fn component_package(c: &str) -> &str {
+    c.split_once('/').map_or(c, |(p, _)| p)
+}
+
+/// Does `want` (a component, or a bare package meaning "any of its
+/// components") name `have`?
+pub fn component_matches(want: &str, have: &str) -> bool {
+    if want.contains('/') {
+        expand_component(want) == expand_component(have)
+    } else {
+        component_package(have) == want
+    }
+}
+
+/// Lines that are component names (`ime list -s`, `query-services --brief`),
+/// kept exactly as the device spells them: `ime` only accepts an input
+/// method by its own id (`pkg/.Cls`, not `pkg/pkg.Cls`).
+pub fn parse_components(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for l in text.lines() {
+        let l = l.trim();
+        if valid_component(l) && !out.iter().any(|o| component_matches(o, l)) {
+            out.push(l.to_string());
+        }
+    }
+    out
+}
+
+/// Keyboards (input methods).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InputMethods {
+    /// `secure/default_input_method`.
+    pub default: Option<String>,
+    /// Enabled in Settings (`ime list -s`).
+    pub enabled: BTreeSet<String>,
+    /// Every installed input method (`ime list -a -s`).
+    pub available: Vec<String>,
+}
+
+impl InputMethods {
+    pub fn of_package(&self, pkg: &str) -> Vec<&String> {
+        self.available
+            .iter()
+            .filter(|c| component_package(c) == pkg)
+            .collect()
+    }
+}
+
+/// The three `ime`/`settings` reads, separated by `@@` lines.
+pub fn parse_input_methods(text: &str) -> InputMethods {
+    let mut parts = text.split("\n@@");
+    let default = parts
+        .next()
+        .map(str::trim)
+        .filter(|d| valid_component(d))
+        .map(str::to_string);
+    InputMethods {
+        default,
+        enabled: parse_components(parts.next().unwrap_or(""))
+            .into_iter()
+            .collect(),
+        available: parse_components(parts.next().unwrap_or("")),
+    }
+}
+
+/// Do Not Disturb modes, as profiles spell them, with `cmd notification
+/// set_dnd`'s word and the `global/zen_mode` number for each.
+pub const DND_MODES: &[(&str, &str, &str)] = &[
+    ("off", "off", "0"),
+    ("priority", "priority", "1"),
+    ("silence", "none", "2"),
+    ("alarms", "alarms", "3"),
+];
+
+/// Notification access, Do Not Disturb access and the Do Not Disturb mode.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Notifications {
+    /// off, priority, alarms or silence.
+    pub dnd: String,
+    /// Components allowed to read notifications.
+    pub listeners: BTreeSet<String>,
+    /// Every installed notification listener service.
+    pub listener_services: Vec<String>,
+    /// Packages allowed to change Do Not Disturb.
+    pub dnd_access: BTreeSet<String>,
+}
+
+impl Notifications {
+    pub fn has_listener(&self, pkg: &str) -> bool {
+        self.listeners.iter().any(|c| component_package(c) == pkg)
+    }
+}
+
+/// The lines after `header` in `dumpsys notification` that belong to user 0:
+/// `a:b:c (user: 0 isPrimary: true)`. The settings Android mirrors these
+/// into (`enabled_notification_listeners`, ...) can lag behind, so the dump
+/// is what counts. `isPrimary: false` entries are implied by something else
+/// (every app with notification access may also change Do Not Disturb) and
+/// come and go with it, so only the primary list is read.
+fn parse_allowed(text: &str, header: &str) -> Vec<String> {
+    let mut lines = text.lines().skip_while(|l| l.trim() != header).skip(1);
+    let mut out = Vec::new();
+    while let Some(l) = lines.next().map(str::trim) {
+        let Some((list, user)) = l.rsplit_once(" (user: ") else {
+            break;
+        };
+        let user0 = user.starts_with("0 ") || user.starts_with("0)");
+        if user0 && !user.contains("isPrimary: false") {
+            out.extend(
+                list.split(':')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            );
+        }
+    }
+    out
+}
+
+/// `zen_mode`, `@@`, listener services, `@@`, the `dumpsys notification`
+/// "Allowed" sections.
+pub fn parse_notifications(text: &str) -> Result<Notifications> {
+    let mut parts = text.split("\n@@");
+    let zen = parts.next().unwrap_or("").trim();
+    let dnd = DND_MODES
+        .iter()
+        .find(|(_, _, n)| *n == zen)
+        .map(|(w, _, _)| w.to_string())
+        .with_context(|| format!("unexpected global/zen_mode `{zen}`"))?;
+    let listener_services = parse_components(parts.next().unwrap_or(""));
+    let dump = parts.next().unwrap_or("");
+    if !dump.contains("Allowed notification listeners:") {
+        bail!("`dumpsys notification` has no list of allowed notification listeners");
+    }
+    let listeners = parse_allowed(dump, "Allowed notification listeners:")
+        .into_iter()
+        .filter(|c| valid_component(c))
+        .map(|c| expand_component(&c))
+        .collect();
+    let dnd_access = parse_allowed(dump, "Allowed condition providers:")
+        .into_iter()
+        .filter(|p| valid_package(p, false))
+        .collect();
+    Ok(Notifications {
+        dnd,
+        listeners,
+        listener_services,
+        dnd_access,
+    })
+}
+
 // ------------------------------------------------------------------- actions
 
 /// Where an app to install comes from.
@@ -612,6 +796,36 @@ pub enum Action {
     BatteryOptimize {
         package: String,
     },
+    /// `ime enable` + `ime set`: make this the keyboard. A bare package name
+    /// (an app installed in the same run) is resolved just before running.
+    SetKeyboard {
+        ime: String,
+    },
+    /// `ime disable`: take a keyboard out of the enabled list.
+    DisableKeyboard {
+        ime: String,
+    },
+    /// `cmd notification set_dnd`: off, priority, alarms or silence.
+    SetDnd {
+        mode: String,
+    },
+    /// `cmd notification allow_listener`: notification access. A bare
+    /// package name means every listener the app has, resolved when run.
+    AllowListener {
+        component: String,
+    },
+    /// `cmd notification disallow_listener`.
+    DisallowListener {
+        component: String,
+    },
+    /// `cmd notification allow_dnd`: may change Do Not Disturb.
+    AllowDndAccess {
+        package: String,
+    },
+    /// `cmd notification disallow_dnd`.
+    DisallowDndAccess {
+        package: String,
+    },
 }
 
 impl Action {
@@ -676,6 +890,27 @@ impl Action {
             Action::BatteryOptimize { package } => {
                 format!("cmd deviceidle whitelist {}", q(&format!("-{package}")))
             }
+            Action::SetKeyboard { ime } => format!("ime enable {0} && ime set {0}", q(ime)),
+            Action::DisableKeyboard { ime } => format!("ime disable {}", q(ime)),
+            Action::SetDnd { mode } => {
+                let word = DND_MODES
+                    .iter()
+                    .find(|(m, _, _)| m == mode)
+                    .map_or(mode.as_str(), |(_, w, _)| w);
+                format!("cmd notification set_dnd {}", q(word))
+            }
+            Action::AllowListener { component } => {
+                format!("cmd notification allow_listener {}", q(component))
+            }
+            Action::DisallowListener { component } => {
+                format!("cmd notification disallow_listener {}", q(component))
+            }
+            Action::AllowDndAccess { package } => {
+                format!("cmd notification allow_dnd {}", q(package))
+            }
+            Action::DisallowDndAccess { package } => {
+                format!("cmd notification disallow_dnd {}", q(package))
+            }
         })
     }
 
@@ -694,10 +929,17 @@ impl Action {
             | Action::AddRoleHolder { package, .. }
             | Action::RemoveRoleHolder { package, .. }
             | Action::BatteryUnrestrict { package }
-            | Action::BatteryOptimize { package } => Some(package),
+            | Action::BatteryOptimize { package }
+            | Action::AllowDndAccess { package }
+            | Action::DisallowDndAccess { package } => Some(package),
+            Action::SetKeyboard { ime: c }
+            | Action::DisableKeyboard { ime: c }
+            | Action::AllowListener { component: c }
+            | Action::DisallowListener { component: c } => Some(component_package(c)),
             Action::PutSetting { .. }
             | Action::DeleteSetting { .. }
-            | Action::SetNightMode { .. } => None,
+            | Action::SetNightMode { .. }
+            | Action::SetDnd { .. } => None,
         }
     }
 
@@ -739,6 +981,28 @@ impl Action {
             }
             Action::BatteryOptimize { package } => {
                 format!("put {package} back under battery optimization")
+            }
+            Action::SetKeyboard { ime } => {
+                format!("make {} the keyboard", short_component(ime))
+            }
+            Action::DisableKeyboard { ime } => {
+                format!("disable keyboard {}", short_component(ime))
+            }
+            Action::SetDnd { mode } => format!("Do Not Disturb {mode}"),
+            Action::AllowListener { component } => {
+                format!("give {} notification access", short_component(component))
+            }
+            Action::DisallowListener { component } => {
+                format!(
+                    "take notification access from {}",
+                    short_component(component)
+                )
+            }
+            Action::AllowDndAccess { package } => {
+                format!("give {package} Do Not Disturb access")
+            }
+            Action::DisallowDndAccess { package } => {
+                format!("take Do Not Disturb access from {package}")
             }
         }
     }
@@ -785,6 +1049,10 @@ pub trait Target {
     fn night_mode(&self) -> Result<String>;
     /// Apps exempt from battery optimization.
     fn power_whitelist(&self) -> Result<PowerWhitelist>;
+    /// Keyboards: the default, the enabled ones and every installed one.
+    fn input_methods(&self) -> Result<InputMethods>;
+    /// Do Not Disturb, notification access and Do Not Disturb access.
+    fn notifications(&self) -> Result<Notifications>;
     /// Run any action except [`Action::InstallApk`].
     fn run(&self, action: &Action) -> Result<()>;
     /// Install one APK, or a base APK plus splits (in one session).
@@ -1040,6 +1308,23 @@ impl Target for AdbTarget {
             bail!("reading battery optimization exemptions: {err}");
         }
         Ok(parse_power_whitelist(&out.stdout))
+    }
+
+    fn input_methods(&self) -> Result<InputMethods> {
+        let text = self.read(
+            "settings get secure default_input_method; echo @@; ime list -s; echo @@; ime list -a -s",
+        )?;
+        Ok(parse_input_methods(&text))
+    }
+
+    fn notifications(&self) -> Result<Notifications> {
+        // The dump is ~150 KB; only the two "Allowed" sections are needed.
+        let text = self.read(
+            "settings get global zen_mode; echo @@; \
+             cmd package query-services --brief -a android.service.notification.NotificationListenerService; \
+             echo @@; dumpsys notification | grep -A8 -E '^ *Allowed (notification listeners|condition providers):' || true",
+        )?;
+        parse_notifications(&text).context("reading notification settings")
     }
 
     fn run(&self, action: &Action) -> Result<()> {
@@ -1438,5 +1723,104 @@ feature:android.hardware.vulkan.level=1
         );
         let round: Action = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
         assert_eq!(round, a);
+    }
+
+    #[test]
+    fn components() {
+        assert!(valid_component("com.a/.Ime"));
+        assert!(valid_component("com.a/com.a.Outer$Inner"));
+        assert!(!valid_component("com.a"));
+        assert!(!valid_component("com.a/."));
+        assert!(!valid_component("com.a/.X; reboot"));
+        assert_eq!(expand_component("com.a/.Ime"), "com.a/com.a.Ime");
+        assert_eq!(expand_component("com.a/org.b.Ime"), "com.a/org.b.Ime");
+        assert_eq!(short_component("com.a/com.a.Ime"), "com.a/.Ime");
+        assert_eq!(short_component("com.a/org.b.Ime"), "com.a/org.b.Ime");
+        assert!(component_matches("com.a", "com.a/.Ime"));
+        assert!(component_matches("com.a/.Ime", "com.a/com.a.Ime"));
+        assert!(!component_matches("com.a/.Other", "com.a/com.a.Ime"));
+        assert!(!component_matches("com.ab", "com.a/.Ime"));
+    }
+
+    #[test]
+    fn input_methods_parse() {
+        // Real API 35 emulator output of the three reads.
+        let ims = parse_input_methods(
+            "com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME\n\
+             @@\n\
+             com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME\n\
+             @@\n\
+             com.google.android.tts/com.google.android.apps.speech.tts.googletts.settings.asr.voiceime.VoiceInputMethodService\n\
+             com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME\n",
+        );
+        assert_eq!(
+            ims.default.as_deref(),
+            Some("com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME")
+        );
+        assert_eq!(ims.enabled.len(), 1);
+        assert_eq!(ims.available.len(), 2);
+        assert_eq!(ims.of_package("com.google.android.tts").len(), 1);
+        // No keyboard set at all.
+        assert_eq!(parse_input_methods("null\n@@\n@@\n").default, None);
+        assert_eq!(
+            Action::SetKeyboard {
+                ime: "com.a/.Ime".into()
+            }
+            .command()
+            .unwrap(),
+            "ime enable 'com.a/.Ime' && ime set 'com.a/.Ime'"
+        );
+    }
+
+    #[test]
+    fn notifications_parse() {
+        // Trimmed from a real API 35 emulator.
+        let text = "1\n@@\n5 services found:\n  Service #0:\n    priority=0 preferredOrder=0 match=0x108000\n    com.google.android.apps.nexuslauncher/com.android.launcher3.notification.NotificationListener\n  Service #1:\n    com.google.android.gms/.auth.proximity.phonehub.PhoneHubNotificationListenerService\n@@\n    Allowed notification listeners:\n      com.google.android.as/com.google.android.apps.miphone.aiai.common.notification.service.AiAiNotificationListenerService:com.google.android.apps.nexuslauncher/com.android.launcher3.notification.NotificationListener (user: 0 isPrimary: true)\n      com.work.app/.L (user: 10 isPrimary: false)\n    Has user set:\n      userId=0 value={com.nope/com.nope.X}\n--\n    Allowed condition providers:\n      com.google.android.apps.wellbeing:com.google.android.dialer:com.google.android.gms (user: 0 isPrimary: true)\n      com.google.android.as:com.google.android.apps.nexuslauncher (user: 0 isPrimary: false)\n    Has user set:\n";
+        let n = parse_notifications(text).unwrap();
+        assert_eq!(n.dnd, "priority");
+        assert_eq!(
+            n.listener_services,
+            vec![
+                "com.google.android.apps.nexuslauncher/com.android.launcher3.notification.NotificationListener",
+                "com.google.android.gms/.auth.proximity.phonehub.PhoneHubNotificationListenerService",
+            ]
+        );
+        assert!(n.has_listener("com.google.android.as"));
+        assert!(n.has_listener("com.google.android.apps.nexuslauncher"));
+        // Other users' approvals and the "user set" history don't count.
+        assert!(!n.has_listener("com.work.app"));
+        assert!(!n.has_listener("com.nope"));
+        assert!(n.dnd_access.contains("com.google.android.dialer"));
+        // Implied by notification access, not granted on its own.
+        assert!(
+            !n.dnd_access
+                .contains("com.google.android.apps.nexuslauncher")
+        );
+        assert_eq!(n.dnd_access.len(), 3);
+        // Nothing allowed yet.
+        let empty = parse_notifications(
+            "0\n@@\n@@\n    Allowed notification listeners:\n    Has user set:\n    Allowed condition providers:\n",
+        )
+        .unwrap();
+        assert!(empty.listeners.is_empty() && empty.dnd_access.is_empty());
+        assert_eq!(empty.dnd, "off");
+        assert!(parse_notifications("7\n@@\n@@\n").is_err());
+        assert!(parse_notifications("0\n@@\n@@\nnothing here\n").is_err());
+        assert_eq!(
+            Action::SetDnd {
+                mode: "silence".into()
+            }
+            .command()
+            .unwrap(),
+            "cmd notification set_dnd 'none'"
+        );
+        assert_eq!(
+            Action::AllowListener {
+                component: "com.a/com.a.Outer$L".into()
+            }
+            .command()
+            .unwrap(),
+            "cmd notification allow_listener 'com.a/com.a.Outer$L'"
+        );
     }
 }

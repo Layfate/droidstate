@@ -7,8 +7,9 @@
 //! list, an exact package name always beats a glob.
 
 use crate::android::{
-    APPOP_MODES, Namespace, Source, normalize_permission, normalize_role, valid_appop,
-    valid_package, valid_permission, valid_setting_key,
+    APPOP_MODES, DND_MODES, Namespace, Source, expand_component, normalize_permission,
+    normalize_role, valid_appop, valid_component, valid_package, valid_permission,
+    valid_setting_key,
 };
 use crate::profiles;
 use anyhow::{Context, Result, anyhow, bail};
@@ -45,6 +46,34 @@ struct RawFile {
     display: RawDisplay,
     #[serde(default)]
     battery: RawBattery,
+    #[serde(default)]
+    input: RawInput,
+    #[serde(default)]
+    notifications: RawNotifications,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawInput {
+    /// The keyboard: a package, or `package/Service` when it has several.
+    keyboard: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawNotifications {
+    /// off | priority | alarms | silence (or false).
+    do_not_disturb: Option<toml::Value>,
+    /// Apps allowed to read notifications (notification access).
+    #[serde(default)]
+    access: Vec<String>,
+    #[serde(default)]
+    no_access: Vec<String>,
+    /// Apps allowed to change Do Not Disturb.
+    #[serde(default)]
+    dnd_access: Vec<String>,
+    #[serde(default)]
+    no_dnd_access: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -177,6 +206,14 @@ pub struct Desired {
     pub dark_mode: Option<String>,
     /// Package -> exempt from battery optimization?
     pub battery: BTreeMap<String, bool>,
+    /// Keyboard: a bare package or an expanded `pkg/Class` component.
+    pub keyboard: Option<String>,
+    /// off, priority, alarms or silence.
+    pub dnd: Option<String>,
+    /// Package -> may read notifications?
+    pub notification_access: BTreeMap<String, bool>,
+    /// Package -> may change Do Not Disturb?
+    pub dnd_access: BTreeMap<String, bool>,
 }
 
 impl Desired {
@@ -204,6 +241,26 @@ impl Desired {
             && self.roles.is_empty()
             && self.dark_mode.is_none()
             && self.battery.is_empty()
+            && self.keyboard.is_none()
+            && self.dnd.is_none()
+            && self.notification_access.is_empty()
+            && self.dnd_access.is_empty()
+    }
+
+    /// How many things this profile asks for.
+    pub fn rule_count(&self) -> usize {
+        self.package_rules.len()
+            + self.install.len()
+            + self.settings.len()
+            + self.permissions.len()
+            + self.appops.len()
+            + self.roles.len()
+            + self.battery.len()
+            + usize::from(self.dark_mode.is_some())
+            + usize::from(self.keyboard.is_some())
+            + usize::from(self.dnd.is_some())
+            + self.notification_access.len()
+            + self.dnd_access.len()
     }
 }
 
@@ -494,7 +551,72 @@ fn merge(d: &mut Desired, raw: RawFile, label: &str, base_dir: &Path) -> Result<
             d.battery.insert(pkg.clone(), unrestricted);
         }
     }
+
+    if let Some(k) = &raw.input.keyboard {
+        if !valid_package(k, false) && !valid_component(k) {
+            bail!(
+                "[input] keyboard must be a package name, or `package/Service` for one of its                  input methods, not `{k}`"
+            );
+        }
+        d.keyboard = Some(expand_component(k));
+    }
+
+    let n = &raw.notifications;
+    if let Some(v) = &n.do_not_disturb {
+        d.dnd = Some(dnd_value(v)?);
+    }
+    for (what, on, off, map) in [
+        (
+            "access",
+            &n.access,
+            &n.no_access,
+            &mut d.notification_access,
+        ),
+        (
+            "dnd_access",
+            &n.dnd_access,
+            &n.no_dnd_access,
+            &mut d.dnd_access,
+        ),
+    ] {
+        let mut here = BTreeSet::new();
+        for (list, allow) in [(on, true), (off, false)] {
+            for pkg in list {
+                if !valid_package(pkg, false) {
+                    bail!("invalid package name `{pkg}` in [notifications] {what}");
+                }
+                if !here.insert(pkg.clone()) {
+                    bail!("{pkg} is in [notifications] both {what} and no_{what}");
+                }
+                map.insert(pkg.clone(), allow);
+            }
+        }
+    }
     Ok(())
+}
+
+/// `[notifications] do_not_disturb`.
+pub fn dnd_value(v: &toml::Value) -> Result<String> {
+    let word = match v {
+        toml::Value::Boolean(false) => Some("off"),
+        toml::Value::String(s) => {
+            let s = s.to_ascii_lowercase();
+            match s.as_str() {
+                "none" | "total_silence" => Some("silence"),
+                "all" => Some("off"),
+                _ => DND_MODES
+                    .iter()
+                    .find(|(m, _, _)| *m == s)
+                    .map(|(m, _, _)| *m),
+            }
+        }
+        _ => None,
+    };
+    word.map(str::to_string).with_context(|| {
+        format!(
+            "[notifications] do_not_disturb must be \"off\", \"priority\", \"alarms\" or \"silence\", not {v}"
+        )
+    })
 }
 
 /// `[display] dark_mode`, as the word `cmd uimode night` takes.
@@ -992,5 +1114,56 @@ unrestricted = [\"com.x; reboot\"]"
             .unwrap_or_else(|e| panic!("profile {name}: {e:#}"));
             assert!(!d.is_empty(), "profile {name} is empty");
         }
+    }
+
+    #[test]
+    fn input_and_notifications() {
+        let d = parse(
+            r#"[input]
+            keyboard = "org.fossify.keyboard/.Ime"
+            [notifications]
+            do_not_disturb = "Priority"
+            access = ["nodomain.freeyourgadget.gadgetbridge"]
+            no_access = ["com.google.android.as"]
+            dnd_access = ["com.x"]
+            no_dnd_access = ["com.y"]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            d.keyboard.as_deref(),
+            Some("org.fossify.keyboard/org.fossify.keyboard.Ime")
+        );
+        assert_eq!(d.dnd.as_deref(), Some("priority"));
+        assert!(d.notification_access["nodomain.freeyourgadget.gadgetbridge"]);
+        assert!(!d.notification_access["com.google.android.as"]);
+        assert!(d.dnd_access["com.x"] && !d.dnd_access["com.y"]);
+        assert_eq!(d.rule_count(), 6);
+        for (v, want) in [
+            ("false", "off"),
+            ("\"none\"", "silence"),
+            ("\"alarms\"", "alarms"),
+            ("\"all\"", "off"),
+        ] {
+            let d = parse(&format!("[notifications]\ndo_not_disturb = {v}")).unwrap();
+            assert_eq!(d.dnd.as_deref(), Some(want));
+        }
+        for bad in [
+            "[notifications]\ndo_not_disturb = \"sometimes\"",
+            "[notifications]\ndo_not_disturb = true",
+            "[notifications]\naccess = [\"com.x\"]\nno_access = [\"com.x\"]",
+            "[notifications]\ndnd_access = [\"com.x; reboot\"]",
+            "[notifications]\nchannels = []",
+            "[input]\nkeyboard = \"com.x/'; reboot\"",
+            "[input]\nkeyboard = \"\"",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            parse("[input]\nkeyboard = \"com.x\"")
+                .unwrap()
+                .keyboard
+                .as_deref(),
+            Some("com.x")
+        );
     }
 }

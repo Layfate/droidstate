@@ -2,9 +2,18 @@
 # End-to-end test against a real device or emulator:
 #   capture -> apply -> drift -> undo -> capture, and the two captures must match.
 # Usage: DS=target/release/droidstate tests/e2e.sh
+# With more than one device attached, pick the test device with ANDROID_SERIAL
+# (both adb and droidstate honor it); the script refuses to guess.
 set -euo pipefail
 
 DS="${DS:-target/debug/droidstate}"
+if [ -z "${ANDROID_SERIAL:-}" ]; then
+  n="$(adb devices | awk 'NR > 1 && $2 == "device"' | wc -l)"
+  if [ "$n" -ne 1 ]; then
+    echo "$n devices attached; set ANDROID_SERIAL to the one to test on" >&2
+    exit 1
+  fi
+fi
 PROFILE="$(dirname "$0")/e2e/droidstate.toml"
 # Inside the repo, not /tmp: background shells on Windows can map /tmp
 # differently from the native tools, and files there went missing.
@@ -17,6 +26,11 @@ cleanup() {
     # Leave the device as we found it even when a step failed.
     echo "e2e failed (exit $code); undoing whatever was applied" >&2
     for _ in 1 2 3; do "$DS" undo --yes >/dev/null 2>&1 || true; done
+    if "$DS" undo --list 2>/dev/null | grep -q ' active '; then
+      # Keep the snapshots so the device can still be put back by hand.
+      echo "undo did not finish; snapshots kept in $DROIDSTATE_HOME" >&2
+      return
+    fi
   fi
   rm -rf "$WORK"
 }
@@ -45,6 +59,11 @@ done
 step "capture baseline"
 "$DS" -f "$WORK/before.toml" drift
 
+step "a portable capture has no device guard and replays cleanly"
+"$DS" capture --portable -o "$WORK/portable.toml"
+if grep -q '^\[device\]' "$WORK/portable.toml"; then echo "portable capture has a [device] guard" >&2; exit 1; fi
+"$DS" -f "$WORK/portable.toml" drift
+
 step "incompatible or mis-signed APKs are refused at plan time"
 BLOCKED="$(dirname "$0")/e2e/blocked.toml"
 set +e
@@ -71,6 +90,14 @@ step "apply"
 step "drift after apply (must be in sync)"
 "$DS" -f "$PROFILE" drift
 
+step "compare agrees: the profile and the device match"
+"$DS" compare "$PROFILE"
+
+step "the new keyboard is the default, and notification settings took"
+adb shell settings get secure default_input_method | tee "$WORK/ime.txt"
+grep -q '^rkr.simplekeyboard.inputmethod/' "$WORK/ime.txt"
+[ "$(adb shell settings get global zen_mode | tr -d '')" = "1" ] || { echo "Do Not Disturb should be priority" >&2; exit 1; }
+
 step "split APK went in as one package with both parts"
 adb shell pm path dev.droidstate.fixture.split | tee "$WORK/split.txt"
 grep -q "base.apk" "$WORK/split.txt" && grep -q "split_config.xxhdpi.apk" "$WORK/split.txt"
@@ -84,6 +111,12 @@ else
   code=$?
   [ "$code" -eq 2 ] || { echo "expected exit 2, got $code" >&2; exit 1; }
 fi
+set +e
+out="$("$DS" compare "$PROFILE")"; code=$?
+set -e
+echo "$out"
+[ "$code" -eq 2 ] || { echo "expected compare to exit 2, got $code" >&2; exit 1; }
+grep -q "global/window_animation_scale" <<<"$out" || { echo "compare should show the drifted setting" >&2; exit 1; }
 "$DS" -f "$PROFILE" apply --yes
 
 step "undo every snapshot"
@@ -95,6 +128,7 @@ step "device is back to the baseline"
 "$DS" capture -o "$WORK/after.toml"
 diff -u "$WORK/before.toml" "$WORK/after.toml"
 "$DS" -f "$WORK/before.toml" drift
+"$DS" compare "$WORK/before.toml"
 
 step "re-running undo is a no-op"
 "$DS" undo --yes

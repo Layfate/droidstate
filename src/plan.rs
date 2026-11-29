@@ -3,8 +3,8 @@
 //! from what was on the device at plan time.
 
 use crate::android::{
-    Action, DeviceInfo, Namespace, PkgState, Source, Target, glob_match, night_mode_label,
-    role_alias,
+    Action, DeviceInfo, Namespace, PkgState, Source, Target, component_matches, component_package,
+    glob_match, night_mode_label, role_alias, short_component,
 };
 use crate::config::{Desired, SettingWant, WantPkg, same_setting};
 use anyhow::{Context, Result};
@@ -22,6 +22,8 @@ pub enum Kind {
     Role,
     Display,
     Battery,
+    Keyboard,
+    Notifications,
 }
 
 impl Kind {
@@ -36,6 +38,8 @@ impl Kind {
             Kind::Role => ("default app", "default apps"),
             Kind::Display => ("display setting", "display settings"),
             Kind::Battery => ("battery exemption", "battery exemptions"),
+            Kind::Keyboard => ("keyboard", "keyboards"),
+            Kind::Notifications => ("notification setting", "notification settings"),
         };
         format!("{n} {}", if n == 1 { one } else { many })
     }
@@ -50,6 +54,8 @@ impl Kind {
             Kind::Role => "default apps",
             Kind::Display => "display",
             Kind::Battery => "battery optimization",
+            Kind::Keyboard => "keyboard",
+            Kind::Notifications => "notifications",
         }
     }
 }
@@ -126,6 +132,24 @@ pub const CRITICAL: &[(&str, &str)] = &[
     ("com.android.launcher3", "the home screen"),
     ("com.google.android.apps.nexuslauncher", "the home screen"),
     ("com.sec.android.app.launcher", "the home screen"),
+    // TVs and headsets: their home screens and settings, so a debloat glob
+    // can't leave a box with nothing to navigate.
+    (
+        "com.google.android.tvlauncher",
+        "the Android TV home screen",
+    ),
+    (
+        "com.google.android.leanbacklauncher",
+        "the Android TV home screen",
+    ),
+    (
+        "com.google.android.apps.tv.launcherx",
+        "the Google TV home screen",
+    ),
+    ("com.android.tv.settings", "the Android TV Settings app"),
+    ("com.amazon.tv.launcher", "the Fire TV home screen"),
+    ("com.oculus.vrshell", "the Quest home environment"),
+    ("com.oculus.systemux", "the Quest system interface"),
     ("com.samsung.android.honeyboard", "the default keyboard"),
     (
         "com.google.android.gms",
@@ -862,7 +886,241 @@ pub fn build(target: &dyn Target, desired: &Desired, opts: PlanOptions) -> Resul
         }
     }
 
+    if let Some(want) = &desired.keyboard {
+        plan_keyboard(target, want, &will_exist, &will_install, &mut plan)?;
+    }
+    if desired.dnd.is_some()
+        || !desired.notification_access.is_empty()
+        || !desired.dnd_access.is_empty()
+    {
+        plan_notifications(target, desired, &will_exist, &will_install, &mut plan)?;
+    }
+
     Ok(plan)
+}
+
+fn simple(kind: Kind, subject: String, from: &str, to: &str, a: Action, u: Vec<Action>) -> Change {
+    Change {
+        kind,
+        subject,
+        from: from.into(),
+        to: to.into(),
+        actions: vec![a],
+        undo: u,
+        warning: None,
+    }
+}
+
+fn plan_keyboard(
+    target: &dyn Target,
+    want: &str,
+    will_exist: &BTreeSet<String>,
+    will_install: &BTreeSet<String>,
+    plan: &mut Plan,
+) -> Result<()> {
+    let pkg = component_package(want);
+    if !will_exist.contains(pkg) {
+        plan.notes.push(format!(
+            "can't make {pkg} the keyboard: it is not installed"
+        ));
+        return Ok(());
+    }
+    let imes = target.input_methods()?;
+    let cur = imes.default.clone();
+    if cur.as_deref().is_some_and(|c| component_matches(want, c)) {
+        return Ok(());
+    }
+    let new = will_install.contains(pkg);
+    // An app installed in this run is resolved to its input method when
+    // the keyboard is set; anything else is resolved now.
+    let ime = if new {
+        want.to_string()
+    } else {
+        let found: Vec<&String> = imes
+            .of_package(pkg)
+            .into_iter()
+            .filter(|c| component_matches(want, c))
+            .collect();
+        match found.as_slice() {
+            [one] => (*one).clone(),
+            [] => {
+                plan.blockers.push(if want.contains('/') {
+                    format!(
+                        "keyboard {}: no such input method on this device",
+                        short_component(want)
+                    )
+                } else {
+                    format!("keyboard {pkg}: this app is not a keyboard")
+                });
+                return Ok(());
+            }
+            many => {
+                let names: Vec<String> = many.iter().map(|c| short_component(c)).collect();
+                plan.blockers.push(format!(
+                    "keyboard {pkg} has several input methods ({}); name one, e.g. keyboard = \"{}\"",
+                    names.join(", "),
+                    names[0]
+                ));
+                return Ok(());
+            }
+        }
+    };
+    let mut undo = Vec::new();
+    if let Some(old) = &cur {
+        undo.push(Action::SetKeyboard { ime: old.clone() });
+    }
+    // Leave the enabled list as it was, too (a fresh install's keyboard
+    // goes away with the app).
+    if !new && !imes.enabled.contains(&ime) {
+        undo.push(Action::DisableKeyboard { ime: ime.clone() });
+    }
+    plan.changes.push(simple(
+        Kind::Keyboard,
+        "keyboard".into(),
+        &cur.as_deref()
+            .map(short_component)
+            .unwrap_or_else(|| "(none)".into()),
+        &if new {
+            format!("{} (new install)", short_component(&ime))
+        } else {
+            short_component(&ime)
+        },
+        Action::SetKeyboard { ime },
+        undo,
+    ));
+    Ok(())
+}
+
+fn plan_notifications(
+    target: &dyn Target,
+    desired: &Desired,
+    will_exist: &BTreeSet<String>,
+    will_install: &BTreeSet<String>,
+    plan: &mut Plan,
+) -> Result<()> {
+    let st = target.notifications()?;
+    if let Some(want) = &desired.dnd
+        && *want != st.dnd
+    {
+        plan.changes.push(simple(
+            Kind::Notifications,
+            "do not disturb".into(),
+            &st.dnd,
+            want,
+            Action::SetDnd { mode: want.clone() },
+            vec![Action::SetDnd {
+                mode: st.dnd.clone(),
+            }],
+        ));
+    }
+    let label = |b: bool| if b { "allowed" } else { "not allowed" };
+
+    for (pkg, &want) in &desired.notification_access {
+        let subject = format!("{pkg} notification access");
+        if will_install.contains(pkg) {
+            // Uninstalling a fresh install drops its access, so no undo.
+            if want {
+                plan.changes.push(simple(
+                    Kind::Notifications,
+                    subject,
+                    "(new install)",
+                    label(true),
+                    Action::AllowListener {
+                        component: pkg.clone(),
+                    },
+                    vec![],
+                ));
+            }
+            continue;
+        }
+        if !will_exist.contains(pkg) {
+            plan.notes.push(format!(
+                "notification access for {pkg}: not installed, skipped"
+            ));
+            continue;
+        }
+        if st.has_listener(pkg) == want {
+            continue;
+        }
+        let comps: Vec<String> = if want {
+            st.listener_services
+                .iter()
+                .filter(|c| component_package(c) == pkg)
+                .cloned()
+                .collect()
+        } else {
+            st.listeners
+                .iter()
+                .filter(|c| component_package(c) == pkg)
+                .cloned()
+                .collect()
+        };
+        if comps.is_empty() {
+            plan.notes.push(format!(
+                "{pkg} doesn't ask for notification access, skipped"
+            ));
+            continue;
+        }
+        let allow = |c: &String| Action::AllowListener {
+            component: c.clone(),
+        };
+        let deny = |c: &String| Action::DisallowListener {
+            component: c.clone(),
+        };
+        let (actions, undo) = if want {
+            (
+                comps.iter().map(allow).collect(),
+                comps.iter().map(deny).collect(),
+            )
+        } else {
+            (
+                comps.iter().map(deny).collect(),
+                comps.iter().map(allow).collect(),
+            )
+        };
+        plan.changes.push(Change {
+            kind: Kind::Notifications,
+            subject,
+            from: label(!want).into(),
+            to: label(want).into(),
+            actions,
+            undo,
+            warning: None,
+        });
+    }
+
+    for (pkg, &want) in &desired.dnd_access {
+        let subject = format!("{pkg} Do Not Disturb access");
+        let new = will_install.contains(pkg);
+        if !new && !will_exist.contains(pkg) {
+            plan.notes.push(format!(
+                "Do Not Disturb access for {pkg}: not installed, skipped"
+            ));
+            continue;
+        }
+        let cur = !new && st.dnd_access.contains(pkg);
+        if cur == want {
+            continue;
+        }
+        let (on, off) = (
+            Action::AllowDndAccess {
+                package: pkg.clone(),
+            },
+            Action::DisallowDndAccess {
+                package: pkg.clone(),
+            },
+        );
+        let (act, undo) = if want { (on, off) } else { (off, on) };
+        plan.changes.push(simple(
+            Kind::Notifications,
+            subject,
+            if new { "(new install)" } else { label(cur) },
+            label(want),
+            act,
+            if new { vec![] } else { vec![undo] },
+        ));
+    }
+    Ok(())
 }
 
 fn perm_change(pkg: &str, perm: &str, from: &str, granted: bool) -> Change {

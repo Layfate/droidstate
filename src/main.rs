@@ -3,13 +3,13 @@ use clap::{Parser, Subcommand};
 use droidstate::adb::AdbServer;
 use droidstate::android::{AdbTarget, Target};
 use droidstate::apply::{self, Event};
-use droidstate::capture;
 use droidstate::config::{self, Desired};
 use droidstate::fetch::NetInstaller;
 use droidstate::plan::{self, PlanOptions};
 use droidstate::profiles;
 use droidstate::render::{self, BOLD, CYAN, DIM, GREEN, RED, YELLOW, paint};
 use droidstate::snapshot::Store;
+use droidstate::{capture, compare};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -86,9 +86,37 @@ enum Cmd {
         /// Look up installed apps on F-Droid and mark them "fdroid".
         #[arg(long)]
         fdroid: bool,
+        /// For setting up other phones: no [device] guard, and apps are
+        /// looked up on F-Droid (implies --fdroid).
+        #[arg(long)]
+        portable: bool,
         /// Overwrite the output file if it exists.
         #[arg(long)]
         overwrite: bool,
+    },
+    /// Show what differs between two devices, two profiles, or a device and
+    /// a profile. Exit 0 if they match, 2 if they differ.
+    #[command(
+        after_help = "Each side is a profile file or a device serial; `device` (or leaving B                             out) means the device picked by --serial / $ANDROID_SERIAL.
+                            Examples:
+                              droidstate compare old-phone.toml          # a capture vs this device
+                              droidstate compare SERIAL1 SERIAL2         # two attached devices
+                              droidstate compare work.toml home.toml     # two profiles"
+    )]
+    Compare {
+        /// First side: a profile file, a device serial, or `device`.
+        a: String,
+        /// Second side (default: the selected device).
+        b: Option<String>,
+        /// Print the comparison as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Also list what only a device has when comparing it with a profile.
+        #[arg(long)]
+        all: bool,
+        /// Compare every setting on devices, not just the curated list.
+        #[arg(long)]
+        all_settings: bool,
     },
     /// Check the profile for mistakes without touching a device.
     Validate,
@@ -149,6 +177,46 @@ fn load_profile(path: &Path) -> Result<Desired> {
 
 fn connect(serial: Option<&str>) -> Result<AdbTarget> {
     AdbTarget::select(AdbServer::from_env(), serial)
+}
+
+enum Operand {
+    File(PathBuf, Box<Desired>),
+    Device(AdbTarget),
+}
+
+/// A `compare` side: an existing file, `device`, or an attached serial.
+fn operand(spec: Option<&str>, serial: Option<&str>) -> Result<Operand> {
+    let spec = match spec {
+        None | Some("device") => return Ok(Operand::Device(connect(serial)?)),
+        Some(s) => s,
+    };
+    let path = Path::new(spec);
+    if path.is_file() {
+        let d = config::load(path)?;
+        return Ok(Operand::File(path.to_path_buf(), Box::new(d)));
+    }
+    let attached = AdbServer::from_env()
+        .devices()
+        .map(|ds| ds.iter().any(|d| d.serial == spec))
+        .unwrap_or(false);
+    if attached {
+        return Ok(Operand::Device(connect(Some(spec))?));
+    }
+    bail!("`{spec}` is neither a profile file nor an attached device (see `droidstate devices`)")
+}
+
+fn side(o: &Operand) -> Result<compare::Side<'_>> {
+    Ok(match o {
+        Operand::File(path, d) => {
+            let label = if d.sources.len() > 1 {
+                format!("{} ({})", path.display(), d.sources.join(" + "))
+            } else {
+                path.display().to_string()
+            };
+            compare::Side::profile((**d).clone(), label)
+        }
+        Operand::Device(t) => compare::Side::device(t)?,
+    })
 }
 
 fn confirm(question: &str) -> Result<bool> {
@@ -439,6 +507,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             output,
             all_settings,
             fdroid,
+            portable,
             overwrite,
         } => {
             let target = connect(serial)?;
@@ -448,7 +517,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 &target,
                 &capture::Options {
                     all_settings,
-                    on_fdroid: if fdroid { Some(&lookup) } else { None },
+                    portable,
+                    on_fdroid: if fdroid || portable {
+                        Some(&lookup)
+                    } else {
+                        None
+                    },
                 },
             )?;
             match output {
@@ -465,16 +539,40 @@ fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
 
+        Cmd::Compare {
+            a,
+            b,
+            json,
+            all,
+            all_settings,
+        } => {
+            let (oa, ob) = (operand(Some(&a), serial)?, operand(b.as_deref(), serial)?);
+            if let (Operand::Device(x), Operand::Device(y)) = (&oa, &ob)
+                && x.serial() == y.serial()
+            {
+                bail!(
+                    "both sides are device {}; name two devices, or a profile and a device",
+                    x.serial()
+                );
+            }
+            let sa = side(&oa)?;
+            let sb = side(&ob)?;
+            let c = compare::compare(&sa, &sb, all_settings)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&c)?);
+            } else {
+                anstream::print!("{}", compare::text(&c, all));
+            }
+            Ok(if c.is_same() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(2)
+            })
+        }
+
         Cmd::Validate => {
             let d = load_profile(&cli.file)?;
-            let n = d.package_rules.len()
-                + d.install.len()
-                + d.settings.len()
-                + d.permissions.len()
-                + d.appops.len()
-                + d.roles.len()
-                + d.battery.len()
-                + usize::from(d.dark_mode.is_some());
+            let n = d.rule_count();
             anstream::println!(
                 "{} {} ({} rule(s) from {})",
                 paint(GREEN, "valid:"),

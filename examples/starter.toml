@@ -61,3 +61,11 @@ enable = []
 # [battery]
 # unrestricted = ["org.thoughtcrime.securesms"]  # exempt from battery optimization
 # optimized = []                                 # back under battery optimization
+
+# [input]
+# keyboard = "dev.patrickgold.florisboard"       # package, or "package/.Service"
+
+# [notifications]
+# do_not_disturb = "off"                         # off | priority | alarms | silence
+# access = []                                    # may read notifications
+# dnd_access = []                                # may change Do Not Disturb

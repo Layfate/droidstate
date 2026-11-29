@@ -1,6 +1,6 @@
 //! Executing a [`Plan`] and undoing a [`Snapshot`].
 
-use crate::android::{Action, Target};
+use crate::android::{Action, Target, component_matches};
 use crate::fetch::Installer;
 use crate::plan::{Change, Plan};
 use crate::snapshot::{Entry, Snapshot, Store};
@@ -59,6 +59,53 @@ fn run_action(
                 crate::android::role_alias(role)
             ))
         }),
+        Action::SetKeyboard { ime } => {
+            // Use the device's own id for the input method (`ime` takes
+            // nothing else). A keyboard installed moments ago can take a
+            // moment to be registered, so look a few times.
+            let mut tries = 0;
+            let found = loop {
+                let found: Vec<String> = target
+                    .input_methods()?
+                    .available
+                    .into_iter()
+                    .filter(|c| crate::android::component_matches(ime, c))
+                    .collect();
+                tries += 1;
+                if !found.is_empty() || tries >= 10 {
+                    break found;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            };
+            let pkg = crate::android::component_package(ime);
+            match found.as_slice() {
+                [one] => target.run(&Action::SetKeyboard { ime: one.clone() })?,
+                [] if ime.contains('/') => {
+                    anyhow::bail!("no input method {ime} on this device")
+                }
+                [] => anyhow::bail!("{pkg} is not a keyboard (it has no input method)"),
+                [first, ..] => anyhow::bail!(
+                    "{pkg} has several input methods; name one in the profile as `{}`",
+                    crate::android::short_component(first)
+                ),
+            }
+            Ok(None)
+        }
+        Action::AllowListener { component } if !component.contains('/') => {
+            let comps: Vec<String> = target
+                .notifications()?
+                .listener_services
+                .into_iter()
+                .filter(|c| crate::android::component_package(c) == component)
+                .collect();
+            if comps.is_empty() {
+                anyhow::bail!("{component} doesn't ask for notification access");
+            }
+            for c in comps {
+                target.run(&Action::AllowListener { component: c })?;
+            }
+            Ok(None)
+        }
         other => target.run(other).map(|()| None),
     }
 }
@@ -179,6 +226,30 @@ pub fn satisfied(target: &dyn Target, a: &Action) -> Result<bool> {
         Action::SetNightMode { mode } => &target.night_mode()? == mode,
         Action::BatteryUnrestrict { package } => target.power_whitelist()?.contains(package),
         Action::BatteryOptimize { package } => !target.power_whitelist()?.user.contains(package),
+        Action::SetKeyboard { ime } => target
+            .input_methods()?
+            .default
+            .is_some_and(|d| component_matches(ime, &d)),
+        Action::DisableKeyboard { ime } => !target
+            .input_methods()?
+            .enabled
+            .iter()
+            .any(|e| component_matches(ime, e)),
+        Action::SetDnd { mode } => &target.notifications()?.dnd == mode,
+        Action::AllowListener { component } => target
+            .notifications()?
+            .listeners
+            .iter()
+            .any(|l| component_matches(component, l)),
+        Action::DisallowListener { component } => !target
+            .notifications()?
+            .listeners
+            .iter()
+            .any(|l| component_matches(component, l)),
+        Action::AllowDndAccess { package } => target.notifications()?.dnd_access.contains(package),
+        Action::DisallowDndAccess { package } => {
+            !target.notifications()?.dnd_access.contains(package)
+        }
     })
 }
 
