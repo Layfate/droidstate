@@ -68,6 +68,9 @@ macro_rules! trace {
     };
 }
 
+/// How long to wait for a device that went offline mid-run.
+pub const RECONNECT_WAIT: Duration = Duration::from_secs(45);
+
 const SHELL_ID_STDIN: u8 = 0;
 const SHELL_ID_STDOUT: u8 = 1;
 const SHELL_ID_STDERR: u8 = 2;
@@ -198,10 +201,33 @@ impl AdbServer {
     }
 
     /// Open a stream to `service` on the device with this serial.
+    ///
+    /// If the device has briefly dropped off (adbd restart, Wi-Fi blip, a
+    /// loose cable), wait up to [`RECONNECT_WAIT`] for it to come back
+    /// instead of failing every remaining step.
     pub fn open(&self, serial: &str, service: &str) -> Result<TcpStream> {
-        let mut s = self.connect()?;
-        send_request(&mut s, &format!("host:transport:{serial}"))?;
-        read_status(&mut s).with_context(|| format!("device `{serial}` is not available"))?;
+        let started = std::time::Instant::now();
+        let mut s = loop {
+            let mut s = self.connect()?;
+            send_request(&mut s, &format!("host:transport:{serial}"))?;
+            match read_status(&mut s) {
+                Ok(()) => break s,
+                Err(e) => {
+                    let msg = e.to_string();
+                    let transient = msg.contains("offline")
+                        || msg.contains("not found")
+                        || msg.contains("no devices")
+                        || msg.contains("connecting")
+                        || msg.contains("authorizing");
+                    if !transient || started.elapsed() >= RECONNECT_WAIT {
+                        return Err(e)
+                            .with_context(|| format!("device `{serial}` is not available"));
+                    }
+                    trace!("device {serial}: {msg}; waiting for it to come back");
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+        };
         send_request(&mut s, service)?;
         read_status(&mut s).with_context(|| format!("device refused service `{service}`"))?;
         Ok(s)
