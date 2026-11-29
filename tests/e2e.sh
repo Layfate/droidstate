@@ -6,7 +6,10 @@ set -euo pipefail
 
 DS="${DS:-target/debug/droidstate}"
 PROFILE="$(dirname "$0")/e2e/droidstate.toml"
-WORK="$(mktemp -d)"
+# Inside the repo, not /tmp: background shells on Windows can map /tmp
+# differently from the native tools, and files there went missing.
+WORK="$(cd "$(dirname "$0")/.." && pwd)/target/e2e-work"
+rm -rf "$WORK"; mkdir -p "$WORK"
 export DROIDSTATE_HOME="$WORK/home"
 cleanup() {
   code=$?

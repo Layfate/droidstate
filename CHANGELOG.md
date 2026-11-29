@@ -17,6 +17,11 @@
   before installing anything.
 
 ### Changed
+- `plan` is about 2x faster on a 40-app profile (1.9 s -> 0.9 s on an emulator; more
+  over Wi-Fi): permissions for many apps come from one `dumpsys package packages`
+  (apps it can't fully answer for, like shared-user system apps, are still read one
+  by one), and app-ops, roles, settings and package lists are read in parallel.
+  Plans are identical to before. `DROIDSTATE_PARALLEL` controls the parallelism.
 - `plan` and `drift` exit `1` when the plan is blocked, and a blocked plan no
   longer claims the device "matches the profile".
 - `{ fdroid = true }` and `{ manual = true }` table forms, so they can carry a pin.

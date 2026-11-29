@@ -233,7 +233,8 @@ droidstate drift || droidstate apply --yes   # self-healing test device
 Useful environment variables: `ANDROID_SERIAL` (default device), `ADB_SERVER_SOCKET` /
 `ANDROID_ADB_SERVER_PORT` (non-default adb server), `DROIDSTATE_HOME` (where undo
 snapshots are kept; defaults to your OS's local data directory), and
-`DROIDSTATE_TRACE=1` (log every adb command with timings).
+`DROIDSTATE_TRACE=1` (log every adb command with timings), and `DROIDSTATE_PARALLEL`
+(how many adb streams to read with at once; default 6, `1` to disable).
 
 ## How it works
 
@@ -241,7 +242,11 @@ droidstate speaks the adb server's own socket protocol on port 5037 (the same on
 `adb` command uses), so USB, Wi-Fi and pairing work exactly as they do for adb, without
 parsing `adb` output. Commands run over the v2 shell protocol, which keeps stdout,
 stderr and real exit codes apart. State is read with `cmd package`, `settings`,
-`dumpsys package`, `cmd appops` and `cmd role`. The parsers are tested against real
+`dumpsys package`, `cmd appops` and `cmd role`. Each of those starts a process on the
+phone, so reads are batched: permissions for many apps come from one
+`dumpsys package packages`, and per-item reads (app-ops, roles, settings, package
+lists) run on several adb streams at once. A 40-app profile plans in about a second
+(`DROIDSTATE_PARALLEL=1` turns the parallel reads off). The parsers are tested against real
 output captured from an Android 15 emulator, and CI runs the full
 capture → apply → drift → undo cycle on an emulator and checks that the phone ends up
 byte-for-byte where it started.

@@ -308,6 +308,18 @@ fn indent_of(line: &str) -> usize {
 /// Pull requested and granted permissions for `pkg` out of
 /// `dumpsys package <pkg>`. Returns `None` if the package block is missing.
 pub fn parse_dumpsys_permissions(text: &str, pkg: &str) -> Option<PkgPermissions> {
+    parse_permission_block(text, pkg).map(|(p, _)| p)
+}
+
+/// Like [`parse_dumpsys_permissions`] for the all-packages dump
+/// (`dumpsys package packages`). That dump has no "requested permissions"
+/// list, and apps sharing a user ID list no permissions of their own, so
+/// the second value says whether this block can be trusted on its own.
+pub fn parse_full_dump_permissions(text: &str, pkg: &str) -> Option<(PkgPermissions, bool)> {
+    parse_permission_block(text, pkg)
+}
+
+fn parse_permission_block(text: &str, pkg: &str) -> Option<(PkgPermissions, bool)> {
     let header = format!("Package [{pkg}]");
     let lines: Vec<&str> = text.lines().collect();
     let start = lines
@@ -332,10 +344,18 @@ pub fn parse_dumpsys_permissions(text: &str, pkg: &str) -> Option<PkgPermissions
     let mut sec = Sec::None;
     let mut sec_indent = 0;
     let mut user0 = false;
+    let mut shared_user = false;
+    let mut has_lists = false;
     for line in block {
         let t = line.trim();
         if t.is_empty() {
             continue;
+        }
+        if t.starts_with("sharedUser=") {
+            shared_user = true;
+        }
+        if matches!(t, "install permissions:" | "runtime permissions:") {
+            has_lists = true;
         }
         let ind = indent_of(line);
         if sec != Sec::None && ind <= sec_indent {
@@ -383,7 +403,7 @@ pub fn parse_dumpsys_permissions(text: &str, pkg: &str) -> Option<PkgPermissions
             Sec::None => {}
         }
     }
-    Some(out)
+    Some((out, has_lists && !shared_user))
 }
 
 /// `cmd appops get <pkg> <OP>` prints e.g.
@@ -682,6 +702,85 @@ pub trait Target {
     fn install(&self, apks: &[Vec<u8>]) -> Result<()>;
     /// `cmd package list features`: hardware and software features.
     fn features(&self) -> Result<BTreeSet<String>>;
+
+    // Batched reads. The defaults just loop; AdbTarget overrides them to
+    // use one big dump or parallel streams, which is what makes `plan` fast.
+
+    /// Settings for several namespaces.
+    fn settings_many(
+        &self,
+        ns: &[Namespace],
+    ) -> Result<BTreeMap<Namespace, BTreeMap<String, String>>> {
+        ns.iter().map(|n| Ok((*n, self.settings(*n)?))).collect()
+    }
+
+    /// Permission state for each package in `wanted` (package -> the
+    /// permissions the profile cares about). `None` = not installed.
+    fn permissions_many(
+        &self,
+        wanted: &BTreeMap<String, BTreeSet<String>>,
+    ) -> Result<BTreeMap<String, Option<PkgPermissions>>> {
+        wanted
+            .keys()
+            .map(|p| Ok((p.clone(), self.permissions(p)?)))
+            .collect()
+    }
+
+    /// App-op modes for (package, op) pairs, one result per pair.
+    fn appops_many(&self, pairs: &[(String, String)]) -> Vec<Result<String>> {
+        pairs.iter().map(|(p, o)| self.appop(p, o)).collect()
+    }
+
+    /// Role holders for each role, one result per role.
+    fn role_holders_many(&self, roles: &[String]) -> Vec<Result<Vec<String>>> {
+        roles.iter().map(|r| self.role_holders(r)).collect()
+    }
+}
+
+/// How many adb streams to run at once for per-item reads. Each `cmd` or
+/// `dumpsys` on the device costs a process start (100-500 ms); running a
+/// few side by side uses the phone's other cores. `DROIDSTATE_PARALLEL=1`
+/// turns it off.
+pub fn parallelism() -> usize {
+    std::env::var("DROIDSTATE_PARALLEL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|n: &usize| *n >= 1)
+        .unwrap_or(6)
+        .min(16)
+}
+
+/// Run `f` over `items` on up to `workers` threads, keeping order.
+pub fn parallel_map<T: Sync, R: Send>(
+    items: &[T],
+    workers: usize,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if items.len() <= 1 || workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..workers.min(items.len()) {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= items.len() {
+                        break;
+                    }
+                    let r = f(&items[i]);
+                    *slots[i].lock().unwrap() = Some(r);
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|m| m.into_inner().unwrap().expect("every slot is filled"))
+        .collect()
 }
 
 pub struct AdbTarget {
@@ -766,25 +865,21 @@ impl Target for AdbTarget {
 
     fn packages(&self) -> Result<PackageInventory> {
         // One round trip for all four lists.
-        let sep = "@@droidstate@@";
-        let cmd = format!(
-            "cmd package list packages -u --user 0; echo {sep}; \
-             cmd package list packages --user 0; echo {sep}; \
-             cmd package list packages -d --user 0; echo {sep}; \
-             cmd package list packages -3 --user 0; echo {sep}; \
-             cmd package list packages -s -u --user 0"
-        );
-        let text = self.read(&cmd)?;
-        let parts: Vec<&str> = text.split(sep).collect();
-        if parts.len() != 5 {
-            bail!("unexpected package listing from device");
-        }
+        // Five listings, each its own process on the device: run them side
+        // by side rather than one after another.
+        let flags = ["-u", "", "-d", "-3", "-s -u"];
+        let lists = parallel_map(&flags, parallelism(), |f| {
+            self.read(&format!("cmd package list packages {f} --user 0"))
+                .map(|t| parse_package_list(&t))
+        });
+        let mut it = lists.into_iter();
+        let mut next = || it.next().expect("five listings");
         Ok(PackageInventory {
-            known: parse_package_list(parts[0]),
-            installed: parse_package_list(parts[1]),
-            disabled: parse_package_list(parts[2]),
-            third_party: parse_package_list(parts[3]),
-            system: parse_package_list(parts[4]),
+            known: next()?,
+            installed: next()?,
+            disabled: next()?,
+            third_party: next()?,
+            system: next()?,
         })
     }
 
@@ -845,6 +940,59 @@ impl Target for AdbTarget {
     fn features(&self) -> Result<BTreeSet<String>> {
         let text = self.read("cmd package list features")?;
         Ok(parse_features(&text))
+    }
+
+    fn settings_many(
+        &self,
+        ns: &[Namespace],
+    ) -> Result<BTreeMap<Namespace, BTreeMap<String, String>>> {
+        parallel_map(ns, parallelism(), |n| Ok((*n, self.settings(*n)?)))
+            .into_iter()
+            .collect()
+    }
+
+    fn permissions_many(
+        &self,
+        wanted: &BTreeMap<String, BTreeSet<String>>,
+    ) -> Result<BTreeMap<String, Option<PkgPermissions>>> {
+        let pkgs: Vec<String> = wanted.keys().cloned().collect();
+        let mut out = BTreeMap::new();
+        let mut one_by_one = pkgs.clone();
+        // From three apps up, one dump of every package (~1 s) beats a
+        // dump per app (~0.1-0.5 s each). The full dump has no "requested"
+        // list and omits shared-user apps' permissions, so anything it
+        // can't answer on its own is read individually below.
+        if pkgs.len() >= 3 {
+            let full = self.read("dumpsys package packages")?;
+            one_by_one.clear();
+            for pkg in &pkgs {
+                match parse_full_dump_permissions(&full, pkg) {
+                    None => {
+                        out.insert(pkg.clone(), None);
+                    }
+                    Some((mut perms, true))
+                        if wanted[pkg].iter().all(|p| perms.granted.contains_key(p)) =>
+                    {
+                        perms.requested = perms.granted.keys().cloned().collect();
+                        out.insert(pkg.clone(), Some(perms));
+                    }
+                    Some(_) => one_by_one.push(pkg.clone()),
+                }
+            }
+        }
+        let single = parallel_map(&one_by_one, parallelism(), |p| self.permissions(p));
+        for (pkg, r) in one_by_one.into_iter().zip(single) {
+            out.insert(pkg, r?);
+        }
+        Ok(out)
+    }
+
+    fn appops_many(&self, pairs: &[(String, String)]) -> Vec<Result<String>> {
+        parallel_map(pairs, parallelism(), |(p, o)| self.appop(p, o))
+    }
+
+    fn role_holders_many(&self, roles: &[String]) -> Vec<Result<Vec<String>>> {
+        parallel_map(roles, parallelism(), |r| self.role_holders(r))
     }
 }
 
@@ -988,6 +1136,54 @@ mod tests {
         // Install-time permissions are granted at install.
         assert!(p.is_granted("android.permission.INTERNET"));
         assert!(parse_dumpsys_permissions(text, "com.not.there").is_none());
+    }
+
+    #[test]
+    fn full_package_dump_matches_per_package_dumps() {
+        // DROIDSTATE_TEST_DUMPS=dir with ALL.txt (`dumpsys package packages`)
+        // and <pkg>.txt (`dumpsys package <pkg>`) files from one device.
+        let Ok(dir) = std::env::var("DROIDSTATE_TEST_DUMPS") else {
+            return;
+        };
+        let dir = std::path::Path::new(&dir);
+        let all = std::fs::read_to_string(dir.join("ALL.txt")).unwrap();
+        let (mut n, mut skipped) = (0, 0);
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Some(pkg) = name.strip_suffix(".txt").filter(|p| *p != "ALL") else {
+                continue;
+            };
+            let single = std::fs::read_to_string(e.path()).unwrap();
+            let a = parse_dumpsys_permissions(&single, pkg).unwrap();
+            let (b, complete) = parse_full_dump_permissions(&all, pkg).unwrap();
+            if !complete {
+                // Shared-user apps: droidstate reads these one by one.
+                assert!(all.contains(&format!("Package [{pkg}]")));
+                skipped += 1;
+                continue;
+            }
+            // Where the full dump is trusted it has the same grant state as
+            // the single-package dump, for every permission it lists.
+            assert_eq!(a.granted, b.granted, "{pkg}");
+            n += 1;
+        }
+        eprintln!("{n} packages agree, {skipped} shared-user packages read individually");
+        assert!(n > 0);
+    }
+
+    #[test]
+    fn parallel_map_keeps_order_and_runs_everything() {
+        let items: Vec<u32> = (0..50).collect();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let out = parallel_map(&items, 6, |i| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis((50 - *i as u64) % 7));
+            i * 2
+        });
+        assert_eq!(out, items.iter().map(|i| i * 2).collect::<Vec<_>>());
+        assert_eq!(calls.into_inner(), 50);
+        assert_eq!(parallel_map(&[] as &[u32], 6, |i| *i), Vec::<u32>::new());
+        assert_eq!(parallel_map(&[7u32], 6, |i| *i + 1), vec![8]);
     }
 
     #[test]

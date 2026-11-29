@@ -570,12 +570,14 @@ pub fn build(target: &dyn Target, desired: &Desired, opts: PlanOptions) -> Resul
     }
 
     // ---- settings
-    let mut current: BTreeMap<Namespace, BTreeMap<String, String>> = BTreeMap::new();
-    for (ns, _) in desired.settings.keys() {
-        if !current.contains_key(ns) {
-            current.insert(*ns, target.settings(*ns)?);
-        }
-    }
+    let namespaces: Vec<Namespace> = desired
+        .settings
+        .keys()
+        .map(|(ns, _)| *ns)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let current = target.settings_many(&namespaces)?;
     for ((ns, key), want) in &desired.settings {
         let cur = current[ns].get(key);
         let subject = format!("{ns}/{key}");
@@ -637,6 +639,18 @@ pub fn build(target: &dyn Target, desired: &Desired, opts: PlanOptions) -> Resul
     for ((pkg, perm), granted) in &desired.permissions {
         by_pkg.entry(pkg).or_default().push((perm, *granted));
     }
+    // Read every package we need in one batch.
+    let wanted: BTreeMap<String, BTreeSet<String>> = by_pkg
+        .iter()
+        .filter(|(p, _)| will_exist.contains(**p) && !will_install.contains(**p))
+        .map(|(p, perms)| {
+            (
+                p.to_string(),
+                perms.iter().map(|(n, _)| n.to_string()).collect(),
+            )
+        })
+        .collect();
+    let mut perm_state = target.permissions_many(&wanted)?;
     for (pkg, perms) in by_pkg {
         if will_install.contains(pkg) {
             // Fresh installs start with nothing granted.
@@ -651,7 +665,7 @@ pub fn build(target: &dyn Target, desired: &Desired, opts: PlanOptions) -> Resul
                 .push(format!("permissions for {pkg}: not installed, skipped"));
             continue;
         }
-        let Some(state) = target.permissions(pkg)? else {
+        let Some(state) = perm_state.remove(pkg).flatten() else {
             plan.notes
                 .push(format!("permissions for {pkg}: package not found, skipped"));
             continue;
@@ -675,6 +689,17 @@ pub fn build(target: &dyn Target, desired: &Desired, opts: PlanOptions) -> Resul
     }
 
     // ---- app-ops
+    let to_read: Vec<(String, String)> = desired
+        .appops
+        .keys()
+        .filter(|(p, _)| will_exist.contains(p) && !will_install.contains(p))
+        .cloned()
+        .collect();
+    let mut modes: BTreeMap<(String, String), Result<String>> = to_read
+        .iter()
+        .cloned()
+        .zip(target.appops_many(&to_read))
+        .collect();
     for ((pkg, op), mode) in &desired.appops {
         let cur = if will_install.contains(pkg) {
             "default".to_string()
@@ -683,12 +708,13 @@ pub fn build(target: &dyn Target, desired: &Desired, opts: PlanOptions) -> Resul
                 .push(format!("app-op {op} for {pkg}: not installed, skipped"));
             continue;
         } else {
-            match target.appop(pkg, op) {
-                Ok(m) => m,
-                Err(e) => {
+            match modes.remove(&(pkg.clone(), op.clone())) {
+                Some(Ok(m)) => m,
+                Some(Err(e)) => {
                     plan.blockers.push(format!("{e:#}"));
                     continue;
                 }
+                None => unreachable!("every existing package's app-op was read"),
             }
         };
         if &cur == mode {
@@ -714,6 +740,17 @@ pub fn build(target: &dyn Target, desired: &Desired, opts: PlanOptions) -> Resul
     }
 
     // ---- roles
+    let roles: Vec<String> = desired
+        .roles
+        .iter()
+        .filter(|(_, p)| will_exist.contains(*p))
+        .map(|(r, _)| r.clone())
+        .collect();
+    let mut holders_of: BTreeMap<String, Result<Vec<String>>> = roles
+        .iter()
+        .cloned()
+        .zip(target.role_holders_many(&roles))
+        .collect();
     for (role, pkg) in &desired.roles {
         if !will_exist.contains(pkg) {
             plan.notes.push(format!(
@@ -722,12 +759,13 @@ pub fn build(target: &dyn Target, desired: &Desired, opts: PlanOptions) -> Resul
             ));
             continue;
         }
-        let holders = match target.role_holders(role) {
-            Ok(h) => h,
-            Err(e) => {
+        let holders = match holders_of.remove(role) {
+            Some(Ok(h)) => h,
+            Some(Err(e)) => {
                 plan.blockers.push(format!("{e:#}"));
                 continue;
             }
+            None => unreachable!("every role with an installed target was read"),
         };
         if holders.iter().any(|h| h == pkg) {
             continue;
