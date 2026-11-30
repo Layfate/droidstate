@@ -19,7 +19,6 @@
   `sysui_qs_tiles`. App tiles are `custom(package/.Service)`. Tiles of apps that aren't
   installed are left out with a note, and layouts under six tiles get a warning.
 - `capture` records the tile layout (not with `--portable`) and a disabled flag sync.
-- Published on crates.io: `cargo install droidstate`.
 
 ### Changed
 - Undo snapshots are kept per hardware serial *and* `android_id`. Devices that share a

@@ -130,11 +130,10 @@ keep in git.
 [Releases](https://github.com/Layfate/droidstate/releases/latest) page (GitHub lists each
 file's SHA-256 next to it).
 
-**With Cargo** (Rust 1.88+):
+**From source** (Rust 1.88+):
 
 ```sh
-cargo install droidstate                                  # from crates.io
-cargo install --git https://github.com/Layfate/droidstate # or the latest main
+cargo install --git https://github.com/Layfate/droidstate
 ```
 
 You also need:
