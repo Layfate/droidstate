@@ -153,7 +153,15 @@ pub struct DeviceInfo {
     /// run through translation (e.g. arm64-v8a on x86_64 emulators).
     #[serde(default)]
     pub abis: Vec<String>,
+    /// `secure/android_id`: tells apart devices that share a hardware serial
+    /// (identical emulators, and cheap phones and TV boxes that all report
+    /// `0123456789ABCDEF`). Changes on a factory reset.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub android_id: String,
 }
+
+/// The fake property [`AdbTarget::info`] reports `android_id` under.
+const ANDROID_ID_PROP: &str = "droidstate.android_id";
 
 impl DeviceInfo {
     pub fn from_getprop(serial: &str, props: &BTreeMap<String, String>) -> Self {
@@ -171,11 +179,25 @@ impl DeviceInfo {
                 .filter(|a| !a.is_empty())
                 .map(str::to_string)
                 .collect(),
+            android_id: Some(p(ANDROID_ID_PROP))
+                .filter(|id| id.len() >= 8 && id.chars().all(|c| c.is_ascii_hexdigit()))
+                .unwrap_or_default(),
         }
     }
 
-    /// A key for per-device snapshot storage.
+    /// A key for per-device snapshot storage: the hardware serial (stable
+    /// across USB and wireless) plus `android_id`, since a serial alone isn't
+    /// always unique.
     pub fn storage_key(&self) -> String {
+        if self.android_id.is_empty() {
+            self.legacy_storage_key()
+        } else {
+            format!("{}-{}", self.legacy_storage_key(), self.android_id)
+        }
+    }
+
+    /// The key droidstate 0.3 and older used: the serial alone.
+    pub fn legacy_storage_key(&self) -> String {
         let raw = if self.hardware_serial.is_empty() {
             &self.serial
         } else {
@@ -498,6 +520,101 @@ pub fn parse_power_whitelist(text: &str) -> PowerWhitelist {
         };
     }
     w
+}
+
+// ------------------------------------------------- device_config, quick settings
+
+/// `device_config` namespaces: `activity_manager`, `privacy`, `systemui`, ...
+pub fn valid_device_config_namespace(s: &str) -> bool {
+    all_chars(s, |c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+}
+
+/// `device_config` flag names. `/` and `=` are left out: `device_config
+/// list` prints `namespace/key=value`, so neither may appear in a key.
+pub fn valid_device_config_key(s: &str) -> bool {
+    all_chars(s, |c| {
+        c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | ':')
+    })
+}
+
+/// `device_config list <namespace>` prints `key=value` lines (a value may
+/// itself contain `=`).
+pub fn parse_device_config_list(text: &str) -> BTreeMap<String, String> {
+    text.lines()
+        .filter_map(|l| {
+            let (k, v) = l.trim_end_matches('\r').split_once('=')?;
+            valid_device_config_key(k).then(|| (k.to_string(), v.to_string()))
+        })
+        .collect()
+}
+
+/// `device_config set_sync_disabled_for_tests` modes, with how a plan
+/// reads each. "Sync" is Google Play services pushing server values over
+/// the device's flags.
+pub const SYNC_MODES: &[(&str, &str)] = &[
+    ("none", "enabled"),
+    ("persistent", "disabled"),
+    ("until_reboot", "disabled until reboot"),
+];
+
+pub fn sync_label(mode: &str) -> &str {
+    SYNC_MODES
+        .iter()
+        .find(|(m, _)| *m == mode)
+        .map_or(mode, |(_, l)| l)
+}
+
+/// Do two `device_config` values mean the same? Numbers compare by value
+/// (like settings), booleans ignore case (`DeviceConfig.getBoolean` does).
+pub fn same_device_config(a: &str, b: &str) -> bool {
+    crate::config::same_setting(a, b)
+        || (a.eq_ignore_ascii_case(b)
+            && matches!(a.to_ascii_lowercase().as_str(), "true" | "false"))
+}
+
+/// The secure setting SystemUI keeps the Quick Settings layout in.
+pub const QS_TILES_SETTING: &str = "sysui_qs_tiles";
+
+/// Android ignores a tile list shorter than this (AOSP's
+/// `quick_settings_min_num_tiles`).
+pub const MIN_QS_TILES: usize = 6;
+
+/// A tile as `sysui_qs_tiles` spells it: a stock tile (`internet`, `bt`,
+/// `flashlight`, ...), or `custom(pkg/.Service)` for an app's tile. An app
+/// tile may also be written as just `pkg/.Service`. Returns `None` for
+/// anything else.
+pub fn normalize_tile(s: &str) -> Option<String> {
+    let s = s.trim();
+    let comp = s
+        .strip_prefix("custom(")
+        .and_then(|r| r.strip_suffix(')'))
+        .or_else(|| s.contains('/').then_some(s));
+    match comp {
+        // SystemUI stores ComponentName.flattenToShortString().
+        Some(c) if valid_component(c) => {
+            Some(format!("custom({})", short_component(&expand_component(c))))
+        }
+        Some(_) => None,
+        None => all_chars(s, |c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+        })
+        .then(|| s.to_string()),
+    }
+}
+
+/// The app an app tile belongs to.
+pub fn tile_package(tile: &str) -> Option<&str> {
+    let c = tile.strip_prefix("custom(")?.strip_suffix(')')?;
+    Some(component_package(c))
+}
+
+/// `sysui_qs_tiles`: comma-separated tiles, in order.
+pub fn parse_tiles(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| normalize_tile(t).unwrap_or_else(|| t.trim().to_string()))
+        .collect()
 }
 
 // ------------------------------------------------- components (keyboards, listeners)
@@ -826,6 +943,28 @@ pub enum Action {
     DisallowDndAccess {
         package: String,
     },
+    /// `device_config put`: a feature flag.
+    PutDeviceConfig {
+        namespace: String,
+        key: String,
+        value: String,
+    },
+    /// `device_config delete`.
+    DeleteDeviceConfig {
+        namespace: String,
+        key: String,
+    },
+    /// `device_config set_sync_disabled_for_tests`: none, persistent or
+    /// until_reboot.
+    SetDeviceConfigSync {
+        mode: String,
+    },
+    /// `cmd statusbar set-tiles`: the Quick Settings layout. SystemUI owns
+    /// `sysui_qs_tiles` and writes back over direct edits to it on Android
+    /// 14+, so the layout goes through SystemUI itself.
+    SetQsTiles {
+        tiles: Vec<String>,
+    },
 }
 
 impl Action {
@@ -911,6 +1050,20 @@ impl Action {
             Action::DisallowDndAccess { package } => {
                 format!("cmd notification disallow_dnd {}", q(package))
             }
+            Action::PutDeviceConfig {
+                namespace,
+                key,
+                value,
+            } => format!("device_config put {} {} {}", q(namespace), q(key), q(value)),
+            Action::DeleteDeviceConfig { namespace, key } => {
+                format!("device_config delete {} {}", q(namespace), q(key))
+            }
+            Action::SetDeviceConfigSync { mode } => {
+                format!("device_config set_sync_disabled_for_tests {}", q(mode))
+            }
+            Action::SetQsTiles { tiles } => {
+                format!("cmd statusbar set-tiles {}", q(&tiles.join(",")))
+            }
         })
     }
 
@@ -939,7 +1092,11 @@ impl Action {
             Action::PutSetting { .. }
             | Action::DeleteSetting { .. }
             | Action::SetNightMode { .. }
-            | Action::SetDnd { .. } => None,
+            | Action::SetDnd { .. }
+            | Action::PutDeviceConfig { .. }
+            | Action::DeleteDeviceConfig { .. }
+            | Action::SetDeviceConfigSync { .. }
+            | Action::SetQsTiles { .. } => None,
         }
     }
 
@@ -1004,6 +1161,20 @@ impl Action {
             Action::DisallowDndAccess { package } => {
                 format!("take Do Not Disturb access from {package}")
             }
+            Action::PutDeviceConfig {
+                namespace,
+                key,
+                value,
+            } => format!("set flag {namespace}/{key} = {value}"),
+            Action::DeleteDeviceConfig { namespace, key } => {
+                format!("unset flag {namespace}/{key}")
+            }
+            Action::SetDeviceConfigSync { mode } => {
+                format!("device_config server sync {}", sync_label(mode))
+            }
+            Action::SetQsTiles { tiles } => {
+                format!("set {} Quick Settings tiles", tiles.len())
+            }
         }
     }
 }
@@ -1023,6 +1194,8 @@ pub fn output_failed(out: &ShellOutput) -> Option<String> {
                 || l.contains("Exception: ")
                 || l.starts_with("Unknown package")
                 || l.starts_with("Bad argument")
+                // `device_config delete` of a missing flag, exit code 0.
+                || l.starts_with("Failed to ")
         });
     bad.then(|| {
         if text.is_empty() {
@@ -1053,6 +1226,11 @@ pub trait Target {
     fn input_methods(&self) -> Result<InputMethods>;
     /// Do Not Disturb, notification access and Do Not Disturb access.
     fn notifications(&self) -> Result<Notifications>;
+    /// Every flag set in one `device_config` namespace (Android 10+).
+    fn device_config(&self, namespace: &str) -> Result<BTreeMap<String, String>>;
+    /// `device_config get_sync_disabled_for_tests`: none, persistent or
+    /// until_reboot (Android 12+).
+    fn device_config_sync(&self) -> Result<String>;
     /// Run any action except [`Action::InstallApk`].
     fn run(&self, action: &Action) -> Result<()>;
     /// Install one APK, or a base APK plus splits (in one session).
@@ -1091,6 +1269,17 @@ pub trait Target {
     /// Role holders for each role, one result per role.
     fn role_holders_many(&self, roles: &[String]) -> Vec<Result<Vec<String>>> {
         roles.iter().map(|r| self.role_holders(r)).collect()
+    }
+
+    /// Flags for several `device_config` namespaces.
+    fn device_config_many(
+        &self,
+        namespaces: &[String],
+    ) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+        namespaces
+            .iter()
+            .map(|n| Ok((n.clone(), self.device_config(n)?)))
+            .collect()
     }
 }
 
@@ -1238,7 +1427,10 @@ impl AdbTarget {
 
 impl Target for AdbTarget {
     fn info(&self) -> Result<DeviceInfo> {
-        let props = parse_getprop(&self.read("getprop")?);
+        // android_id rides along as one more `[key]: [value]` line.
+        let props = parse_getprop(&self.read(&format!(
+            "getprop; echo \"[{ANDROID_ID_PROP}]: [$(settings get secure android_id)]\""
+        ))?);
         Ok(DeviceInfo::from_getprop(&self.serial, &props))
     }
 
@@ -1327,6 +1519,26 @@ impl Target for AdbTarget {
         parse_notifications(&text).context("reading notification settings")
     }
 
+    fn device_config(&self, namespace: &str) -> Result<BTreeMap<String, String>> {
+        let out = self.query(&format!("device_config list {}", q(namespace)))?;
+        if let Some(err) = output_failed(&out) {
+            bail!("reading device_config {namespace}: {err}");
+        }
+        Ok(parse_device_config_list(&out.stdout))
+    }
+
+    fn device_config_sync(&self) -> Result<String> {
+        let out = self.query("device_config get_sync_disabled_for_tests")?;
+        if let Some(err) = output_failed(&out) {
+            bail!("reading device_config sync: {err}");
+        }
+        let mode = out.stdout.trim();
+        if !SYNC_MODES.iter().any(|(m, _)| *m == mode) {
+            bail!("unexpected `device_config get_sync_disabled_for_tests` output: {mode}");
+        }
+        Ok(mode.to_string())
+    }
+
     fn run(&self, action: &Action) -> Result<()> {
         let cmd = action
             .command()
@@ -1410,6 +1622,17 @@ impl Target for AdbTarget {
 
     fn role_holders_many(&self, roles: &[String]) -> Vec<Result<Vec<String>>> {
         parallel_map(roles, parallelism(), |r| self.role_holders(r))
+    }
+
+    fn device_config_many(
+        &self,
+        namespaces: &[String],
+    ) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+        parallel_map(namespaces, parallelism(), |n| {
+            Ok((n.clone(), self.device_config(n)?))
+        })
+        .into_iter()
+        .collect()
     }
 }
 
@@ -1821,6 +2044,91 @@ feature:android.hardware.vulkan.level=1
             .command()
             .unwrap(),
             "cmd notification allow_listener 'com.a/com.a.Outer$L'"
+        );
+    }
+
+    #[test]
+    fn device_config_parse_and_commands() {
+        // Real API 35 output: values may hold `=`, and may be empty.
+        let m = parse_device_config_list("a=b=v=1\ne=\nx=-1\nnot a line\n");
+        assert_eq!(m["a"], "b=v=1");
+        assert_eq!(m["e"], "");
+        assert_eq!(m["x"], "-1");
+        assert_eq!(m.len(), 3);
+        assert!(valid_device_config_namespace("activity_manager"));
+        assert!(!valid_device_config_namespace("a b"));
+        assert!(valid_device_config_key("com.android.foo.flag_name"));
+        assert!(!valid_device_config_key("a=b") && !valid_device_config_key("a/b"));
+        assert!(same_device_config("TRUE", "true") && same_device_config("1", "1.0"));
+        assert!(
+            !same_device_config("Yes", "yes"),
+            "only booleans ignore case"
+        );
+        assert!(!same_device_config("true", "1"));
+        assert_eq!(sync_label("persistent"), "disabled");
+        assert_eq!(
+            Action::PutDeviceConfig {
+                namespace: "ns".into(),
+                key: "k".into(),
+                value: "it's; reboot".into(),
+            }
+            .command()
+            .unwrap(),
+            r"device_config put 'ns' 'k' 'it'\''s; reboot'"
+        );
+        assert_eq!(
+            Action::SetDeviceConfigSync {
+                mode: "persistent".into()
+            }
+            .command()
+            .unwrap(),
+            "device_config set_sync_disabled_for_tests 'persistent'"
+        );
+        let failed = ShellOutput {
+            stdout: "Failed to delete nothere from droidstate_probe\n".into(),
+            stderr: String::new(),
+            exit_code: 0,
+        };
+        assert!(output_failed(&failed).is_some());
+    }
+
+    #[test]
+    fn quick_settings_tiles() {
+        assert_eq!(normalize_tile("flashlight").as_deref(), Some("flashlight"));
+        // App tiles: any spelling becomes SystemUI's short form.
+        for t in [
+            "org.x/.Tile",
+            "org.x/org.x.Tile",
+            "custom(org.x/org.x.Tile)",
+            "custom(org.x/.Tile)",
+        ] {
+            assert_eq!(
+                normalize_tile(t).as_deref(),
+                Some("custom(org.x/.Tile)"),
+                "{t}"
+            );
+        }
+        assert_eq!(
+            normalize_tile("custom(com.google.android.permissioncontroller/com.android.permissioncontroller.Tile)")
+                .as_deref(),
+            Some("custom(com.google.android.permissioncontroller/com.android.permissioncontroller.Tile)")
+        );
+        for bad in ["", "a,b", "custom(nope)", "x'; reboot", "custom(org.x/.T"] {
+            assert_eq!(normalize_tile(bad), None, "{bad}");
+        }
+        assert_eq!(tile_package("custom(org.x/.Tile)"), Some("org.x"));
+        assert_eq!(tile_package("bt"), None);
+        assert_eq!(
+            parse_tiles("internet,bt,,custom(org.x/org.x.Tile)"),
+            vec!["internet", "bt", "custom(org.x/.Tile)"]
+        );
+        assert_eq!(
+            Action::SetQsTiles {
+                tiles: vec!["internet".into(), "custom(org.x/.Tile)".into()]
+            }
+            .command()
+            .unwrap(),
+            "cmd statusbar set-tiles 'internet,custom(org.x/.Tile)'"
         );
     }
 }

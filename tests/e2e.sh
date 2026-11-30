@@ -96,7 +96,16 @@ step "compare agrees: the profile and the device match"
 step "the new keyboard is the default, and notification settings took"
 adb shell settings get secure default_input_method | tee "$WORK/ime.txt"
 grep -q '^rkr.simplekeyboard.inputmethod/' "$WORK/ime.txt"
-[ "$(adb shell settings get global zen_mode | tr -d '')" = "1" ] || { echo "Do Not Disturb should be priority" >&2; exit 1; }
+[ "$(adb shell settings get global zen_mode | tr -d '\r')" = "1" ] || { echo "Do Not Disturb should be priority" >&2; exit 1; }
+
+step "device_config and Quick Settings took"
+[ "$(adb shell device_config get droidstate_e2e probe | tr -d '\r')" = "true" ] || { echo "flag droidstate_e2e/probe should be true" >&2; exit 1; }
+[ "$(adb shell device_config get_sync_disabled_for_tests | tr -d '\r')" = "persistent" ] || { echo "device_config sync should be disabled" >&2; exit 1; }
+adb shell settings get secure sysui_qs_tiles | tee "$WORK/tiles.txt"
+grep -q '^flashlight,internet,bt,dnd,airplane,rotation,battery' "$WORK/tiles.txt"
+
+step "--all-devices agrees (one device attached)"
+"$DS" -f "$PROFILE" drift --all-devices
 
 step "split APK went in as one package with both parts"
 adb shell pm path dev.droidstate.fixture.split | tee "$WORK/split.txt"
@@ -129,6 +138,10 @@ step "device is back to the baseline"
 diff -u "$WORK/before.toml" "$WORK/after.toml"
 "$DS" -f "$WORK/before.toml" drift
 "$DS" compare "$WORK/before.toml"
+
+step "the flag is gone and sync is back on"
+[ "$(adb shell device_config get droidstate_e2e probe | tr -d '\r')" = "null" ] || { echo "flag droidstate_e2e/probe should be unset" >&2; exit 1; }
+[ "$(adb shell device_config get_sync_disabled_for_tests | tr -d '\r')" = "none" ] || { echo "device_config sync should be enabled again" >&2; exit 1; }
 
 step "re-running undo is a no-op"
 "$DS" undo --yes

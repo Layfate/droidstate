@@ -3,8 +3,9 @@
 //! from what was on the device at plan time.
 
 use crate::android::{
-    Action, DeviceInfo, Namespace, PkgState, Source, Target, component_matches, component_package,
-    glob_match, night_mode_label, role_alias, short_component,
+    Action, DeviceInfo, MIN_QS_TILES, Namespace, PkgState, QS_TILES_SETTING, Source, Target,
+    component_matches, component_package, glob_match, night_mode_label, parse_tiles, role_alias,
+    same_device_config, short_component, sync_label, tile_package,
 };
 use crate::config::{Desired, SettingWant, WantPkg, same_setting};
 use anyhow::{Context, Result};
@@ -24,6 +25,8 @@ pub enum Kind {
     Battery,
     Keyboard,
     Notifications,
+    DeviceConfig,
+    QuickSettings,
 }
 
 impl Kind {
@@ -40,6 +43,8 @@ impl Kind {
             Kind::Battery => ("battery exemption", "battery exemptions"),
             Kind::Keyboard => ("keyboard", "keyboards"),
             Kind::Notifications => ("notification setting", "notification settings"),
+            Kind::DeviceConfig => ("device_config flag", "device_config flags"),
+            Kind::QuickSettings => ("Quick Settings layout", "Quick Settings layouts"),
         };
         format!("{n} {}", if n == 1 { one } else { many })
     }
@@ -56,6 +61,8 @@ impl Kind {
             Kind::Battery => "battery optimization",
             Kind::Keyboard => "keyboard",
             Kind::Notifications => "notifications",
+            Kind::DeviceConfig => "device_config",
+            Kind::QuickSettings => "quick settings",
         }
     }
 }
@@ -523,7 +530,8 @@ pub fn build(target: &dyn Target, desired: &Desired, opts: PlanOptions) -> Resul
         }
         let third_party_removal = rule.want == WantPkg::Remove && inv.third_party.contains(pkg);
         let warning = third_party_removal.then(|| {
-            "an app you installed: removing deletes its APK (data is kept), so undo              can't bring it back; reinstall it instead"
+            "an app you installed: removing deletes its APK (data is kept), so undo \
+             can't bring it back; reinstall it instead"
                 .to_string()
         });
         let undo = if third_party_removal {
@@ -600,11 +608,12 @@ pub fn build(target: &dyn Target, desired: &Desired, opts: PlanOptions) -> Resul
         }
     }
 
-    // ---- settings
+    // ---- settings (the Quick Settings layout is a secure setting too)
     let namespaces: Vec<Namespace> = desired
         .settings
         .keys()
         .map(|(ns, _)| *ns)
+        .chain(desired.qs_tiles.as_ref().map(|_| Namespace::Secure))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -860,7 +869,8 @@ pub fn build(target: &dyn Target, desired: &Desired, opts: PlanOptions) -> Resul
             }
             if !want && whitelist.system.contains(pkg) {
                 plan.notes.push(format!(
-                    "{pkg} is exempted from battery optimization by the system;                      it can't be optimized over adb, skipped"
+                    "{pkg} is exempted from battery optimization by the system; \
+                     it can't be optimized over adb, skipped"
                 ));
                 continue;
             }
@@ -895,8 +905,155 @@ pub fn build(target: &dyn Target, desired: &Desired, opts: PlanOptions) -> Resul
     {
         plan_notifications(target, desired, &will_exist, &will_install, &mut plan)?;
     }
+    if desired.device_config_sync.is_some() || !desired.device_config.is_empty() {
+        plan_device_config(target, desired, device.sdk, &mut plan);
+    }
+    if let Some(tiles) = &desired.qs_tiles {
+        let cur = current
+            .get(&Namespace::Secure)
+            .and_then(|s| s.get(QS_TILES_SETTING));
+        plan_tiles(tiles, cur, &will_exist, &mut plan);
+    }
 
     Ok(plan)
+}
+
+/// Shown when a profile sets flags but leaves server sync on.
+pub const SYNC_HINT: &str = "Google Play services can overwrite device_config flags with server \
+                             values; add `sync = \"disabled\"` under [device_config] to keep yours";
+
+fn plan_device_config(target: &dyn Target, desired: &Desired, sdk: u32, plan: &mut Plan) {
+    if sdk < 29 {
+        plan.blockers.push(format!(
+            "device_config flags need Android 10 or newer (this device has SDK {sdk})"
+        ));
+        return;
+    }
+    // Sync first: flags written while it is on can be overwritten.
+    let cur_sync = if sdk >= 31 {
+        match target.device_config_sync() {
+            Ok(m) => Some(m),
+            Err(e) => {
+                plan.blockers.push(format!("{e:#}"));
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(want) = &desired.device_config_sync {
+        match &cur_sync {
+            None => plan.blockers.push(format!(
+                "[device_config] sync needs Android 12 or newer (this device has SDK {sdk})"
+            )),
+            Some(cur) if cur == want => {}
+            Some(cur) => plan.changes.push(simple(
+                Kind::DeviceConfig,
+                "server sync".into(),
+                sync_label(cur),
+                sync_label(want),
+                Action::SetDeviceConfigSync { mode: want.clone() },
+                vec![Action::SetDeviceConfigSync { mode: cur.clone() }],
+            )),
+        }
+    }
+    let sync_on = desired
+        .device_config_sync
+        .as_deref()
+        .or(cur_sync.as_deref())
+        == Some("none");
+    if sync_on && !desired.device_config.is_empty() {
+        plan.notes.push(SYNC_HINT.into());
+    }
+
+    let namespaces: Vec<String> = desired
+        .device_config
+        .keys()
+        .map(|(ns, _)| ns.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let current = match target.device_config_many(&namespaces) {
+        Ok(c) => c,
+        Err(e) => {
+            plan.blockers.push(format!("{e:#}"));
+            return;
+        }
+    };
+    for ((ns, key), want) in &desired.device_config {
+        let cur = current.get(ns).and_then(|m| m.get(key));
+        let put = |v: &String| Action::PutDeviceConfig {
+            namespace: ns.clone(),
+            key: key.clone(),
+            value: v.clone(),
+        };
+        let delete = || Action::DeleteDeviceConfig {
+            namespace: ns.clone(),
+            key: key.clone(),
+        };
+        let (to, action) = match want {
+            SettingWant::Put(v) if cur.is_some_and(|c| same_device_config(c, v)) => continue,
+            SettingWant::Put(v) => (show(Some(v)), put(v)),
+            SettingWant::Unset if cur.is_none() => continue,
+            SettingWant::Unset => ("(unset)".to_string(), delete()),
+        };
+        plan.changes.push(simple(
+            Kind::DeviceConfig,
+            format!("{ns}/{key}"),
+            &show(cur),
+            &to,
+            action,
+            vec![cur.map_or_else(delete, put)],
+        ));
+    }
+}
+
+fn plan_tiles(
+    want: &[String],
+    cur: Option<&String>,
+    will_exist: &BTreeSet<String>,
+    plan: &mut Plan,
+) {
+    // SystemUI drops tiles of apps that aren't installed; asking for them
+    // would show as drift forever.
+    let mut tiles = Vec::new();
+    for t in want {
+        match tile_package(t) {
+            Some(pkg) if !will_exist.contains(pkg) => plan.notes.push(format!(
+                "Quick Settings tile {t}: {pkg} is not installed, left out"
+            )),
+            _ => tiles.push(t.clone()),
+        }
+    }
+    let have = cur.map(|c| parse_tiles(c));
+    if have.as_ref() == Some(&tiles) {
+        return;
+    }
+    let warning = (tiles.len() < MIN_QS_TILES).then(|| {
+        format!(
+            "Android ignores a layout with fewer than {MIN_QS_TILES} tiles on most phones; \
+             list at least {MIN_QS_TILES}"
+        )
+    });
+    let undo = match &have {
+        Some(old) => Action::SetQsTiles { tiles: old.clone() },
+        None => Action::DeleteSetting {
+            namespace: Namespace::Secure,
+            key: QS_TILES_SETTING.into(),
+        },
+    };
+    plan.changes.push(Change {
+        warning,
+        ..simple(
+            Kind::QuickSettings,
+            "tiles".into(),
+            // The old layout is in the undo snapshot; a count keeps the line short.
+            &have.map_or_else(|| "(default)".into(), |h| format!("{} tiles", h.len())),
+            &format!("{} tiles: {}", tiles.len(), tiles.join(", ")),
+            Action::SetQsTiles { tiles },
+            vec![undo],
+        )
+    });
 }
 
 fn simple(kind: Kind, subject: String, from: &str, to: &str, a: Action, u: Vec<Action>) -> Change {

@@ -168,7 +168,19 @@ pub struct NetInstaller {
     force: bool,
     /// A download that sends nothing for this long is abandoned and retried.
     stall: Duration,
+    /// No progress line (several devices are installing at once).
+    quiet: bool,
+    /// Downloads kept for the rest of the run, so applying to several
+    /// devices fetches each APK once. Capped at [`CACHE_LIMIT`] bytes.
+    cache: std::sync::Mutex<std::collections::HashMap<String, Slot>>,
 }
+
+const CACHE_LIMIT: usize = 1024 * 1024 * 1024;
+
+/// One URL's cache entry. Its lock is held for the whole download, so
+/// devices asking for the same APK at once wait for one download instead
+/// of each starting their own.
+type Slot = std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<Vec<u8>>>>>;
 
 impl Default for NetInstaller {
     fn default() -> Self {
@@ -209,7 +221,15 @@ impl NetInstaller {
             fdroid_repo,
             force: false,
             stall: Duration::from_secs(60),
+            quiet: false,
+            cache: Default::default(),
         }
+    }
+
+    /// Don't draw download progress.
+    pub fn quiet(mut self, quiet: bool) -> Self {
+        self.quiet = quiet;
+        self
     }
 
     /// Install even when an APK requires hardware the device lacks.
@@ -219,7 +239,37 @@ impl NetInstaller {
     }
 
     fn get_bytes(&self, url: &str) -> Result<Vec<u8>> {
-        with_retry(|| self.get_bytes_once(url))
+        let slot = self
+            .cache
+            .lock()
+            .unwrap()
+            .entry(url.to_string())
+            .or_default()
+            .clone();
+        let mut entry = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = entry.as_ref() {
+            return Ok(hit.to_vec());
+        }
+        if self.quiet {
+            // No progress bar while several devices work at once, but say
+            // what is being waited for.
+            eprintln!(
+                "    ↓ downloading {}",
+                url.rsplit('/').next().unwrap_or(url)
+            );
+        }
+        let bytes = with_retry(|| self.get_bytes_once(url))?;
+        let used: usize = self
+            .cache
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|s| s.try_lock().ok()?.as_ref().map(|b| b.len()))
+            .sum();
+        if used + bytes.len() <= CACHE_LIMIT {
+            *entry = Some(std::sync::Arc::new(bytes.clone()));
+        }
+        Ok(bytes)
     }
 
     fn get_bytes_once(&self, url: &str) -> Result<Vec<u8>> {
@@ -256,7 +306,7 @@ impl NetInstaller {
             }
         });
         let name = url.rsplit('/').next().unwrap_or(url);
-        let show = std::io::stderr().is_terminal() && !crate::adb::tracing();
+        let show = !self.quiet && std::io::stderr().is_terminal() && !crate::adb::tracing();
         let mut buf = Vec::with_capacity(total.unwrap_or(1 << 20) as usize);
         let mut last = Instant::now();
         loop {
@@ -471,13 +521,16 @@ mod tests {
 
     /// An HTTP server that announces 64 KB and then, for `/stall`, sends
     /// 1 KB and goes quiet with the connection open.
-    fn serve() -> String {
+    fn serve() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use std::io::Write as _;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
         std::thread::spawn(move || {
             for conn in listener.incoming() {
                 let Ok(mut conn) = conn else { continue };
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 std::thread::spawn(move || {
                     let mut req = [0u8; 1024];
                     let n = conn.read(&mut req).unwrap_or(0);
@@ -502,12 +555,12 @@ Connection: close
                 });
             }
         });
-        format!("http://{addr}")
+        (format!("http://{addr}"), hits)
     }
 
     #[test]
     fn stalled_downloads_fail_fast() {
-        let base = serve();
+        let (base, _) = serve();
         let mut net = NetInstaller::new();
         net.stall = Duration::from_millis(500);
         assert_eq!(
@@ -519,6 +572,16 @@ Connection: close
         assert!(format!("{err:#}").contains("stalled"), "{err:#}");
         assert!(transient(&err));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn devices_share_one_download() {
+        let (base, hits) = serve();
+        let net = NetInstaller::new().quiet(true);
+        let url = format!("{base}/app.apk");
+        let got = crate::android::parallel_map(&[0, 1, 2, 3], 4, |_| net.get_bytes(&url).unwrap());
+        assert!(got.iter().all(|b| b.len() == 64 * 1024));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

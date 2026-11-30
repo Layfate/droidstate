@@ -2,8 +2,9 @@
 //! Applying the result to the same device is a no-op by construction.
 
 use crate::android::{
-    DeviceInfo, InputMethods, Namespace, Notifications, PackageInventory, PowerWhitelist, Target,
-    component_package, night_mode_label, role_alias, short_component,
+    DeviceInfo, InputMethods, Namespace, Notifications, PackageInventory, PowerWhitelist,
+    QS_TILES_SETTING, Target, component_package, night_mode_label, parse_tiles, role_alias,
+    short_component,
 };
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
@@ -91,6 +92,8 @@ pub struct Captured {
     pub power: Option<PowerWhitelist>,
     pub ime: Option<InputMethods>,
     pub notifications: Option<Notifications>,
+    /// `device_config` server sync mode (Android 12+).
+    pub device_config_sync: Option<String>,
 }
 
 impl Captured {
@@ -145,6 +148,15 @@ impl Captured {
             .collect()
     }
 
+    /// The Quick Settings tiles, when SystemUI has written them down.
+    pub fn qs_tiles(&self) -> Option<Vec<String>> {
+        let v = self
+            .settings
+            .get(&Namespace::Secure)?
+            .get(QS_TILES_SETTING)?;
+        Some(parse_tiles(v)).filter(|t| !t.is_empty())
+    }
+
     /// System packages removed for the user.
     pub fn removed(&self) -> Vec<&String> {
         self.inv
@@ -180,7 +192,6 @@ pub fn read(target: &dyn Target) -> Result<Captured> {
         crate::config::dark_mode_value(&toml::Value::String(night_mode_label(m).into())).is_ok()
     });
     Ok(Captured {
-        info,
         inv,
         settings,
         roles,
@@ -188,6 +199,12 @@ pub fn read(target: &dyn Target) -> Result<Captured> {
         power: target.power_whitelist().ok(),
         ime: target.input_methods().ok(),
         notifications: target.notifications().ok(),
+        device_config_sync: if info.sdk >= 31 {
+            target.device_config_sync().ok()
+        } else {
+            None
+        },
+        info,
     })
 }
 
@@ -256,6 +273,8 @@ pub fn render(c: &Captured, opts: &Options) -> String {
         let chosen: BTreeMap<&String, &String> = current
             .iter()
             .filter(|(k, _)| opts.all_settings || is_curated(ns, k))
+            // Written as [quick_settings] instead.
+            .filter(|(k, _)| !(ns == Namespace::Secure && *k == QS_TILES_SETTING))
             .collect();
         if chosen.is_empty() {
             continue;
@@ -313,7 +332,37 @@ pub fn render(c: &Captured, opts: &Options) -> String {
         );
         let _ = writeln!(out);
     }
+
+    // Only a non-default mode: flags themselves are mostly server-pushed
+    // and not something to pin down by capturing them.
+    if let Some(mode) = c.device_config_sync.as_deref().filter(|m| *m != "none") {
+        let _ = writeln!(out, "[device_config]");
+        let _ = writeln!(out, "sync = {}", toml_str(sync_word(mode)));
+        let _ = writeln!(out);
+    }
+
+    if let Some(tiles) = c.qs_tiles() {
+        if opts.portable {
+            let _ = writeln!(
+                out,
+                "# [quick_settings] left out: tile names differ between phone makers.\n"
+            );
+        } else {
+            let _ = writeln!(out, "[quick_settings]");
+            list(&mut out, "tiles", &tiles.iter().collect::<Vec<_>>());
+            let _ = writeln!(out);
+        }
+    }
     out.trim_end().to_string() + "\n"
+}
+
+/// How a profile spells a `device_config` sync mode.
+pub fn sync_word(mode: &str) -> &str {
+    match mode {
+        "persistent" => "disabled",
+        "none" => "enabled",
+        other => other,
+    }
 }
 
 pub fn is_curated(ns: Namespace, key: &str) -> bool {

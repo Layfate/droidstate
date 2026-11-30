@@ -250,6 +250,22 @@ pub fn satisfied(target: &dyn Target, a: &Action) -> Result<bool> {
         Action::DisallowDndAccess { package } => {
             !target.notifications()?.dnd_access.contains(package)
         }
+        Action::PutDeviceConfig {
+            namespace,
+            key,
+            value,
+        } => target
+            .device_config(namespace)?
+            .get(key)
+            .is_some_and(|v| crate::android::same_device_config(v, value)),
+        Action::DeleteDeviceConfig { namespace, key } => {
+            !target.device_config(namespace)?.contains_key(key)
+        }
+        Action::SetDeviceConfigSync { mode } => &target.device_config_sync()? == mode,
+        Action::SetQsTiles { tiles } => target
+            .settings(crate::android::Namespace::Secure)?
+            .get(crate::android::QS_TILES_SETTING)
+            .is_some_and(|v| crate::android::parse_tiles(v) == *tiles),
     })
 }
 

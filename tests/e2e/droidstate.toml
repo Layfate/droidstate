@@ -56,3 +56,15 @@ do_not_disturb = "priority"
 access = ["com.google.android.contacts"]
 no_access = ["com.google.android.apps.nexuslauncher"]
 dnd_access = ["com.android.chrome"]
+
+# A flag in a namespace of our own, so nothing on the emulator reads it, and
+# server sync turned off for the run (undo turns it back on).
+[device_config]
+sync = "disabled"
+[device_config.droidstate_e2e]
+probe = true
+
+# Set through SystemUI (`cmd statusbar set-tiles`): Android 14+ writes back
+# over direct edits to sysui_qs_tiles.
+[quick_settings]
+tiles = ["flashlight", "internet", "bt", "dnd", "airplane", "rotation", "battery"]
