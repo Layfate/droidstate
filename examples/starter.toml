@@ -69,3 +69,11 @@ enable = []
 # do_not_disturb = "off"                         # off | priority | alarms | silence
 # access = []                                    # may read notifications
 # dnd_access = []                                # may change Do Not Disturb
+
+# [device_config]
+# sync = "disabled"                              # keep the server from resetting flags (Android 12+)
+# [device_config.activity_manager]
+# max_cached_processes = 64                      # [device_config.<namespace>] flag = value
+
+# [quick_settings]
+# tiles = ["internet", "bt", "flashlight", "dnd", "dark", "rotation"]  # in order; at least 6

@@ -6,8 +6,9 @@
 //! other side mentions by reading it; a profile only describes what it says.
 
 use crate::android::{
-    Namespace, PackageInventory, PkgState, Target, component_matches, night_mode_label,
-    normalize_permission, normalize_role, role_alias, short_component,
+    Namespace, PackageInventory, PkgState, QS_TILES_SETTING, Target, component_matches,
+    night_mode_label, normalize_permission, normalize_role, role_alias, same_device_config,
+    short_component, sync_label, tile_package,
 };
 use crate::capture::{self, Captured, is_curated};
 use crate::config::{Desired, SettingWant, WantPkg, same_setting};
@@ -115,6 +116,8 @@ fn short_permission(p: &str) -> &str {
 
 const ACCESS: &str = " notification access";
 const DND_ACCESS: &str = " Do Not Disturb access";
+const SYNC: &str = "server sync";
+const TILES: &str = "tiles";
 
 /// What a side says about itself. `other` is the other side's package
 /// inventory, used to expand a profile's globs into the packages they hit.
@@ -140,7 +143,8 @@ fn described(
             }
             for (ns, map) in &c.settings {
                 for (k, v) in map {
-                    if all_settings || is_curated(*ns, k) {
+                    let tiles = *ns == Namespace::Secure && k == QS_TILES_SETTING;
+                    if (all_settings || is_curated(*ns, k)) && !tiles {
                         put(Kind::Setting, format!("{ns}/{k}"), v.clone());
                     }
                 }
@@ -173,6 +177,12 @@ fn described(
                     format!("{p}{DND_ACCESS}"),
                     allowed(true),
                 );
+            }
+            if let Some(m) = &c.device_config_sync {
+                put(Kind::DeviceConfig, SYNC.into(), sync_label(m).into());
+            }
+            if let Some(t) = c.qs_tiles() {
+                put(Kind::QuickSettings, TILES.into(), t.join(", "));
             }
         }
         What::Profile(d) => {
@@ -246,6 +256,30 @@ fn described(
                     format!("{pkg}{DND_ACCESS}"),
                     allowed(*a),
                 );
+            }
+            if let Some(m) = &d.device_config_sync {
+                put(Kind::DeviceConfig, SYNC.into(), sync_label(m).into());
+            }
+            for ((ns, key), w) in &d.device_config {
+                let v = match w {
+                    SettingWant::Put(v) => v.clone(),
+                    SettingWant::Unset => "(unset)".into(),
+                };
+                put(Kind::DeviceConfig, format!("{ns}/{key}"), v);
+            }
+            if let Some(t) = &d.qs_tiles {
+                // Like `plan`: against a device, tiles of apps it doesn't
+                // have are left out.
+                let shown: Vec<&str> = t
+                    .iter()
+                    .filter(|t| {
+                        other.is_none_or(|inv| {
+                            tile_package(t).is_none_or(|p| inv.installed.contains(p))
+                        })
+                    })
+                    .map(String::as_str)
+                    .collect();
+                put(Kind::QuickSettings, TILES.into(), shown.join(", "));
             }
         }
     }
@@ -333,12 +367,29 @@ fn lookup(cap: &Captured, target: &dyn Target, kind: Kind, subject: &str) -> Res
                 "unknown".into()
             }
         }
+        Kind::DeviceConfig if subject == SYNC => cap
+            .device_config_sync
+            .as_deref()
+            .map_or("unknown", sync_label)
+            .into(),
+        Kind::DeviceConfig => {
+            let (ns, key) = subject.split_once('/').unwrap_or((subject, ""));
+            // Android 9 and older have no device_config at all.
+            match target.device_config(ns) {
+                Ok(mut flags) => flags.remove(key).unwrap_or_else(|| "(unset)".into()),
+                Err(_) => "unknown".into(),
+            }
+        }
+        Kind::QuickSettings => cap
+            .qs_tiles()
+            .map_or_else(|| "(default)".into(), |t| t.join(", ")),
     })
 }
 
 fn same(kind: Kind, a: &str, b: &str) -> bool {
     match kind {
         Kind::Setting => same_setting(a, b),
+        Kind::DeviceConfig => same_device_config(a, b),
         // A bare package and one of its input methods name the same keyboard.
         Kind::Keyboard => component_matches(a, b) || component_matches(b, a),
         _ => a == b,

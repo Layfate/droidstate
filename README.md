@@ -73,10 +73,13 @@ See every change, with the device's current value next to the new one.
 Only what differs is touched. `drift` exits `2` when an OTA or a factory reset undid your setup.
 
 **⏪ Undo for everything**<br>
-Packages, settings, permissions, app-ops, default apps, dark mode, battery, keyboard, notifications. Journaled as it happens.
+Packages, settings, permissions, app-ops, default apps, dark mode, battery, keyboard, notifications, feature flags, Quick Settings. Journaled as it happens.
 
 **🧩 Composable profiles**<br>
 `extends` built-in or shared profiles; the last file to mention something wins.
+
+**📱 One profile, many phones**<br>
+`--all-devices` plans every attached phone in parallel, asks once, and keeps a separate undo for each.
 
 </td>
 <td width="50%" valign="top">
@@ -92,6 +95,9 @@ Write down a phone as it is today, replay it on the next one, and see exactly ho
 
 **⚡ Fast, native adb**<br>
 Speaks the adb server protocol directly. A 40-app profile plans in about a second.
+
+**🚩 Flags and Quick Settings**<br>
+Pin `device_config` feature flags (and stop the server from resetting them), and lay out the Quick Settings tiles.
 
 </td>
 </tr>
@@ -124,10 +130,11 @@ keep in git.
 [Releases](https://github.com/Layfate/droidstate/releases/latest) page (GitHub lists each
 file's SHA-256 next to it).
 
-**From source** (Rust 1.88+):
+**With Cargo** (Rust 1.88+):
 
 ```sh
-cargo install --git https://github.com/Layfate/droidstate
+cargo install droidstate                                  # from crates.io
+cargo install --git https://github.com/Layfate/droidstate # or the latest main
 ```
 
 You also need:
@@ -167,6 +174,38 @@ droidstate connect 192.168.1.20:41235       # the port on the Wireless debugging
 </details>
 
 <details>
+<summary><b>📱 Several devices at once</b></summary>
+
+<br>
+
+`plan`, `apply`, `drift` and `undo` take `--all-devices`, or several serials
+(`-s A -s B` or `-s A,B`). Every device is read in parallel and gets its own plan; `apply`
+asks once for all of them, then reports each device as it finishes.
+
+```console
+$ droidstate apply --all-devices
+...
+  R58N12ABCDE    SM-S911B · Android 14 (SDK 34)   9 change(s)
+  37081FDJH00ABC Pixel 8 · Android 15 (SDK 35)    in sync
+  0123456789AB   Lenovo TB-X606F · Android 10     blocked: 1 problem(s)
+
+Apply to 1 device(s) (skipping 1 blocked or unreachable)? [y/N]
+```
+
+- A device whose plan is blocked (a `[device]` guard that doesn't fit, a missing app) or
+  that can't be reached is skipped; the others still go ahead.
+- Each device gets its own undo snapshot, as if it had been run alone; `undo --all-devices`
+  reverts the latest one on each.
+- An APK is downloaded once and installed on every device that needs it.
+- A phone attached over USB and Wi-Fi at once is only worked on once.
+- `drift --all-devices` exits `1` if any device is blocked or unreachable, else `2` if any
+  drifted, else `0`. `--json` prints one entry per device.
+
+`DROIDSTATE_DEVICES` sets how many devices are worked on at the same time (default 8).
+
+</details>
+
+<details>
 <summary><b>⌨️ All commands</b></summary>
 
 <br>
@@ -177,6 +216,7 @@ droidstate connect 192.168.1.20:41235       # the port on the Wireless debugging
 | `apply` | Make the device match the profile; shows the plan and asks first |
 | `drift` | Exit `0` in sync, `2` drifted, `1` blocked |
 | `undo` | Undo the most recent apply (`--list`, or a snapshot id) |
+| ↳ `--all-devices` | Run any of the four above on every attached device (or give several `-s`) |
 | `capture` | Write a profile describing the device as it is now (`--portable` for other phones) |
 | `compare` | Show what differs between two devices, two profiles, or a device and a profile |
 | `validate` | Check a profile for mistakes without touching a device |
@@ -205,6 +245,8 @@ One file describes the whole device. Every table is optional.
 | `[battery]` | Battery optimization exemptions | `cmd deviceidle` |
 | `[input]` | The default keyboard | `ime` |
 | `[notifications]` | Do Not Disturb, notification access, Do Not Disturb access | `cmd notification` |
+| `[device_config]` | Feature flags, and whether the server may overwrite them | `device_config` |
+| `[quick_settings]` | The Quick Settings tiles, in order | `cmd statusbar` |
 
 <details open>
 <summary><b>📄 Full example</b></summary>
@@ -270,6 +312,17 @@ do_not_disturb = "off"                             # off | priority | alarms | s
 access = ["nodomain.freeyourgadget.gadgetbridge"]  # may read notifications (watches, KDE Connect)
 no_access = ["com.example.nosy"]
 dnd_access = ["com.example.bedtime"]               # may turn Do Not Disturb on and off
+
+[device_config]
+sync = "disabled"                       # keep Google Play services from resetting flags (Android 12+)
+[device_config.activity_manager]
+max_cached_processes = 64               # [device_config.<namespace>] flag = value
+[device_config.privacy]
+location_indicators_enabled = true
+
+[quick_settings]
+tiles = ["internet", "bt", "flashlight", "dnd", "dark", "rotation",
+         "custom(org.fossify.gallery/.QsTile)"]   # an app's tile, or just "package/.Service"
 ```
 
 </details>
@@ -351,6 +404,33 @@ other apps can change it later, which `drift` will report.
 
 Per-channel notification settings (muting one kind of notification from one app) are
 not managed: Android has no supported way to change another app's channels over adb.
+
+</details>
+
+<details>
+<summary><b>🚩 Feature flags and Quick Settings</b></summary>
+
+<br>
+
+`[device_config.<namespace>]` sets Android's server-controlled feature flags
+(`device_config put`, Android 10+). Booleans are written `true` / `false`, the way
+Android reads them, and `{ unset = true }` deletes a flag. On phones with Google Play
+services, the server pushes its own values over local flags from time to time; that shows
+up as drift, and `sync = "disabled"` stops it (`device_config
+set_sync_disabled_for_tests persistent`, Android 12+). `"until_reboot"` disables it until
+the next restart and `"enabled"` turns it back on. Flags aren't captured, since most of the
+hundreds on a phone are the server's; a disabled sync is.
+
+`[quick_settings] tiles` is the whole layout, in order. Stock tiles use SystemUI's names
+(`internet`, `bt`, `flashlight`, `dnd`, `airplane`, `rotation`, `battery`, `dark`,
+`location`, `hotspot`, `cast`, ...; `capture` writes your current ones down). App tiles
+are `custom(package/.Service)`. On Android 14 and newer SystemUI writes back over direct
+changes to the `sysui_qs_tiles` setting, so droidstate goes through SystemUI itself
+(`cmd statusbar set-tiles`). Android silently drops tiles it doesn't know and ignores
+layouts with fewer than six tiles; the plan warns about short layouts, and `apply`'s
+verification reports a tile that didn't stick. Tiles of apps that aren't installed are
+left out with a note. Tile names differ between phone makers, so `capture --portable`
+leaves the layout out.
 
 </details>
 
@@ -451,6 +531,7 @@ script-friendly exit codes, so droidstate slots into scripts, cron jobs and CI d
 
 ```sh
 droidstate drift || droidstate apply --yes   # self-healing test device
+droidstate drift --all-devices --json        # a whole shelf of devices
 ```
 
 | `drift` exit code | Meaning |
@@ -471,6 +552,7 @@ droidstate drift || droidstate apply --yes   # self-healing test device
 | `DROIDSTATE_HOME` | Where undo snapshots are kept (default: your OS's local data directory) |
 | `DROIDSTATE_TRACE=1` | Log every adb command with timings |
 | `DROIDSTATE_PARALLEL` | How many adb streams to read with at once (default 4, `1` to disable) |
+| `DROIDSTATE_DEVICES` | How many devices `--all-devices` works on at once (default 8) |
 
 </details>
 
@@ -487,7 +569,7 @@ stderr and real exit codes apart.
 <br>
 
 State is read with `cmd package`, `settings`, `dumpsys package`, `cmd appops`,
-`cmd role`, `cmd uimode`, `cmd deviceidle`, `ime` and `cmd notification`. Each of those starts a process on the
+`cmd role`, `cmd uimode`, `cmd deviceidle`, `ime`, `cmd notification` and `device_config`. Each of those starts a process on the
 phone, so reads are batched: permissions for many apps come from one
 `dumpsys package packages`, and per-item reads (app-ops, roles, settings, package
 lists) run on several adb streams at once. A 40-app profile plans in about a second
@@ -499,7 +581,8 @@ phone ends up byte-for-byte where it started.
 
 </details>
 
-**Requires** Android 7+ (Android 10+ for default-app roles).
+**Requires** Android 7+ (Android 10+ for default-app roles and `device_config` flags,
+Android 12+ for turning off flag sync).
 
 ## 🗺️ Roadmap
 
@@ -508,12 +591,13 @@ phone ends up byte-for-byte where it started.
 - [x] Dark mode and battery optimization
 - [x] Default keyboard, Do Not Disturb and notification access
 - [x] `compare` for devices and profiles; portable captures
+- [x] `device_config` feature flags and the Quick Settings layout
+- [x] Multi-device plan, apply, drift and undo for families and device farms
 - [ ] Android TV profiles (TV home screens are already on the critical list); Fire TV and
       Quest once someone can test on the hardware
 - [ ] An on-device companion app (via Shizuku) so `apply` works without a computer
-- [ ] More state: `device_config` flags, quick settings tiles, wallpaper
+- [ ] Wallpaper (`cmd wallpaper` can only dim it; setting one needs the companion app)
 - [ ] A community profile index with per-model debloat lists
-- [ ] Multi-device apply for families and device farms
 
 ## 🤝 Contributing
 

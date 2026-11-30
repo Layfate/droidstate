@@ -97,12 +97,27 @@ impl Store {
         Ok(())
     }
 
-    /// All snapshots for a device, oldest first.
+    /// All snapshots for a device, oldest first. Snapshots from droidstate
+    /// 0.3 and older were keyed by the hardware serial alone and are
+    /// included too; each one is still saved back where it came from,
+    /// because its recorded device has no `android_id`.
     pub fn list(&self, device: &DeviceInfo) -> Result<Vec<Snapshot>> {
-        let dir = self.dir(device);
+        let mut dirs = vec![self.dir(device)];
+        let legacy = self.root.join(device.legacy_storage_key());
+        if !dirs.contains(&legacy) {
+            dirs.push(legacy);
+        }
         let mut out = Vec::new();
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            return Ok(out);
+        for dir in dirs {
+            self.read_dir_into(&dir, &mut out)?;
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(out)
+    }
+
+    fn read_dir_into(&self, dir: &Path, out: &mut Vec<Snapshot>) -> Result<()> {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return Ok(());
         };
         for e in rd.flatten() {
             let p = e.path();
@@ -113,8 +128,7 @@ impl Store {
                 out.push(snap);
             }
         }
-        out.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(out)
+        Ok(())
     }
 
     /// The newest snapshot that still has something to undo.
@@ -211,6 +225,61 @@ mod tests {
         assert!(
             dir.join("ABC123").is_dir(),
             "keyed by hardware serial, not ip:port"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn devices_sharing_a_serial_keep_separate_snapshots() {
+        let dir = std::env::temp_dir().join(format!("droidstate-twins-{}", std::process::id()));
+        let store = Store::at(&dir);
+        let twin = |serial: &str, id: &str| DeviceInfo {
+            serial: serial.into(),
+            hardware_serial: "0123456789ABCDEF".into(),
+            android_id: id.into(),
+            ..Default::default()
+        };
+        let (a, b) = (
+            twin("emulator-5554", "db11a20d4e29845f"),
+            twin("emulator-5556", "8006559aa6812fdd"),
+        );
+        let mut sa = store.create(&a, "a.toml").unwrap();
+        sa.entries.push(Entry {
+            summary: "x".into(),
+            undo: vec![Action::Enable {
+                package: "x".into(),
+            }],
+        });
+        store.save(&sa).unwrap();
+        assert!(
+            store.latest_active(&b).unwrap().is_none(),
+            "b must not see a's snapshot"
+        );
+        assert_eq!(store.latest_active(&a).unwrap().unwrap().id, sa.id);
+
+        // A 0.3 snapshot (serial-only key, no android_id) is still found,
+        // and saving it writes it back to the old folder.
+        let old = DeviceInfo {
+            android_id: String::new(),
+            ..a.clone()
+        };
+        let mut legacy = store.create(&old, "old.toml").unwrap();
+        legacy.id = "20250101-000000".into();
+        legacy.entries = sa.entries.clone();
+        store.save(&legacy).unwrap();
+        let mine = store.list(&a).unwrap();
+        assert_eq!(mine.len(), 2);
+        legacy.undone = true;
+        store.save(&legacy).unwrap();
+        assert!(
+            dir.join("0123456789ABCDEF")
+                .join("20250101-000000.json")
+                .is_file()
+        );
+        assert_eq!(
+            store.list(&a).unwrap().len(),
+            2,
+            "no copy in the new folder"
         );
         std::fs::remove_dir_all(&dir).ok();
     }

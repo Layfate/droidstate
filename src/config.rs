@@ -7,8 +7,9 @@
 //! list, an exact package name always beats a glob.
 
 use crate::android::{
-    APPOP_MODES, DND_MODES, Namespace, Source, expand_component, normalize_permission,
-    normalize_role, valid_appop, valid_component, valid_package, valid_permission,
+    APPOP_MODES, DND_MODES, Namespace, QS_TILES_SETTING, Source, expand_component,
+    normalize_permission, normalize_role, normalize_tile, valid_appop, valid_component,
+    valid_device_config_key, valid_device_config_namespace, valid_package, valid_permission,
     valid_setting_key,
 };
 use crate::profiles;
@@ -50,6 +51,18 @@ struct RawFile {
     input: RawInput,
     #[serde(default)]
     notifications: RawNotifications,
+    /// `[device_config.<namespace>]` tables of flags, plus `sync`.
+    #[serde(default)]
+    device_config: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    quick_settings: RawQuickSettings,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawQuickSettings {
+    /// The Quick Settings tiles, in order.
+    tiles: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -214,6 +227,12 @@ pub struct Desired {
     pub notification_access: BTreeMap<String, bool>,
     /// Package -> may change Do Not Disturb?
     pub dnd_access: BTreeMap<String, bool>,
+    /// (namespace, flag) -> value.
+    pub device_config: BTreeMap<(String, String), SettingWant>,
+    /// none, persistent or until_reboot.
+    pub device_config_sync: Option<String>,
+    /// Quick Settings tiles in order, as `sysui_qs_tiles` spells them.
+    pub qs_tiles: Option<Vec<String>>,
 }
 
 impl Desired {
@@ -245,6 +264,9 @@ impl Desired {
             && self.dnd.is_none()
             && self.notification_access.is_empty()
             && self.dnd_access.is_empty()
+            && self.device_config.is_empty()
+            && self.device_config_sync.is_none()
+            && self.qs_tiles.is_none()
     }
 
     /// How many things this profile asks for.
@@ -261,6 +283,9 @@ impl Desired {
             + usize::from(self.dnd.is_some())
             + self.notification_access.len()
             + self.dnd_access.len()
+            + self.device_config.len()
+            + usize::from(self.device_config_sync.is_some())
+            + usize::from(self.qs_tiles.is_some())
     }
 }
 
@@ -555,7 +580,8 @@ fn merge(d: &mut Desired, raw: RawFile, label: &str, base_dir: &Path) -> Result<
     if let Some(k) = &raw.input.keyboard {
         if !valid_package(k, false) && !valid_component(k) {
             bail!(
-                "[input] keyboard must be a package name, or `package/Service` for one of its                  input methods, not `{k}`"
+                "[input] keyboard must be a package name, or `package/Service` for one of its \
+                 input methods, not `{k}`"
             );
         }
         d.keyboard = Some(expand_component(k));
@@ -592,7 +618,86 @@ fn merge(d: &mut Desired, raw: RawFile, label: &str, base_dir: &Path) -> Result<
             }
         }
     }
+
+    for (name, value) in raw.device_config {
+        match value {
+            toml::Value::Table(flags) => {
+                if !valid_device_config_namespace(&name) {
+                    bail!("invalid device_config namespace `{name}`");
+                }
+                for (key, v) in flags {
+                    if !valid_device_config_key(&key) {
+                        bail!("invalid flag name `{key}` in [device_config.{name}]");
+                    }
+                    let want = device_config_value(&v)
+                        .with_context(|| format!("device_config.{name}.{key}"))?;
+                    d.device_config.insert((name.clone(), key), want);
+                }
+            }
+            v if name == "sync" => d.device_config_sync = Some(sync_value(&v)?),
+            v => bail!(
+                "device_config.{name} = {v}: flags go in a table per namespace, like \
+                 [device_config.activity_manager]; the only plain key is `sync`"
+            ),
+        }
+    }
+
+    if let Some(tiles) = raw.quick_settings.tiles {
+        let mut out: Vec<String> = Vec::new();
+        for t in &tiles {
+            let tile = normalize_tile(t).with_context(|| {
+                format!(
+                    "[quick_settings] tile `{t}`: use a tile name like \"flashlight\", or an app's \
+                     tile as \"custom(package/.Service)\""
+                )
+            })?;
+            if out.contains(&tile) {
+                bail!("[quick_settings] lists tile `{tile}` twice");
+            }
+            out.push(tile);
+        }
+        if out.is_empty() {
+            bail!("[quick_settings] tiles is empty; Android always shows some tiles");
+        }
+        d.qs_tiles = Some(out);
+    }
+    if d.qs_tiles.is_some()
+        && d.settings
+            .contains_key(&(Namespace::Secure, QS_TILES_SETTING.to_string()))
+    {
+        bail!(
+            "set the Quick Settings tiles in [quick_settings] or settings.secure.{QS_TILES_SETTING}, \
+             not both"
+        );
+    }
     Ok(())
+}
+
+/// A `[device_config]` flag value. Booleans are written the way
+/// `DeviceConfig` reads them: `true` / `false`, not settings' `1` / `0`.
+fn device_config_value(v: &toml::Value) -> Result<SettingWant> {
+    match v {
+        toml::Value::Boolean(b) => Ok(SettingWant::Put(b.to_string())),
+        other => setting_value(other),
+    }
+}
+
+/// `[device_config] sync`.
+pub fn sync_value(v: &toml::Value) -> Result<String> {
+    let word = match v {
+        toml::Value::String(s) => match s.to_ascii_lowercase().as_str() {
+            "disabled" | "off" | "persistent" => Some("persistent"),
+            "until_reboot" => Some("until_reboot"),
+            "enabled" | "on" | "none" => Some("none"),
+            _ => None,
+        },
+        _ => None,
+    };
+    word.map(str::to_string).with_context(|| {
+        format!(
+            "[device_config] sync must be \"disabled\", \"until_reboot\" or \"enabled\", not {v}"
+        )
+    })
 }
 
 /// `[notifications] do_not_disturb`.
@@ -1165,5 +1270,68 @@ unrestricted = [\"com.x; reboot\"]"
                 .as_deref(),
             Some("com.x")
         );
+    }
+
+    #[test]
+    fn device_config_and_quick_settings() {
+        let d = parse(
+            r#"[device_config]
+            sync = "Disabled"
+            [device_config.activity_manager]
+            max_cached_processes = 64
+            some_flag = true
+            gone = { unset = true }
+            [device_config.privacy]
+            "com.android.x.flag" = "on"
+            [quick_settings]
+            tiles = ["internet", "bt", "org.x/org.x.Tile", "flashlight"]"#,
+        )
+        .unwrap();
+        assert_eq!(d.device_config_sync.as_deref(), Some("persistent"));
+        let get = |ns: &str, k: &str| d.device_config[&(ns.to_string(), k.to_string())].clone();
+        assert_eq!(
+            get("activity_manager", "max_cached_processes"),
+            SettingWant::Put("64".into())
+        );
+        // DeviceConfig's booleans are words, unlike settings' 1/0.
+        assert_eq!(
+            get("activity_manager", "some_flag"),
+            SettingWant::Put("true".into())
+        );
+        assert_eq!(get("activity_manager", "gone"), SettingWant::Unset);
+        assert_eq!(
+            get("privacy", "com.android.x.flag"),
+            SettingWant::Put("on".into())
+        );
+        assert_eq!(
+            d.qs_tiles.as_deref().unwrap(),
+            ["internet", "bt", "custom(org.x/.Tile)", "flashlight"]
+        );
+        assert_eq!(d.rule_count(), 6);
+        for (v, want) in [
+            ("\"until_reboot\"", "until_reboot"),
+            ("\"enabled\"", "none"),
+        ] {
+            let d = parse(&format!("[device_config]\nsync = {v}")).unwrap();
+            assert_eq!(d.device_config_sync.as_deref(), Some(want));
+            assert!(!d.is_empty());
+        }
+        for bad in [
+            "[device_config]\nsync = \"sometimes\"",
+            "[device_config]\nsync = false",
+            "[device_config]\nmax_cached_processes = 64",
+            "[device_config.\"a b\"]\nx = 1",
+            "[device_config.ns]\n\"a=b\" = 1",
+            "[device_config.ns]\n\"a/b\" = 1",
+            "[device_config.ns]\nx = [1]",
+            "[quick_settings]\ntiles = []",
+            "[quick_settings]\ntiles = [\"bt\", \"bt\"]",
+            "[quick_settings]\ntiles = [\"a,b\"]",
+            "[quick_settings]\ntiles = [\"x'; reboot\"]",
+            "[quick_settings]\ncolumns = 4",
+            "[quick_settings]\ntiles = [\"bt\"]\n[settings.secure]\nsysui_qs_tiles = \"bt\"",
+        ] {
+            assert!(parse(bad).is_err(), "should reject: {bad}");
+        }
     }
 }

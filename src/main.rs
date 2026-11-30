@@ -8,8 +8,10 @@ use droidstate::fetch::NetInstaller;
 use droidstate::plan::{self, PlanOptions};
 use droidstate::profiles;
 use droidstate::render::{self, BOLD, CYAN, DIM, GREEN, RED, YELLOW, paint};
-use droidstate::snapshot::Store;
+use droidstate::snapshot::{Snapshot, Store};
 use droidstate::{capture, compare};
+
+mod fleet;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -22,14 +24,20 @@ const STARTER: &str = include_str!("../examples/starter.toml");
     version,
     about = "Declarative configuration for Android devices over ADB",
     long_about = "Describe a phone in droidstate.toml — packages to remove or disable, apps to \
-                  install, settings, permissions, app-ops and default apps — then plan, apply, \
-                  detect drift and undo. No root needed.",
+                  install, settings, permissions, app-ops, default apps, feature flags and more \
+                  — then plan, apply, detect drift and undo, on one device or many. No root \
+                  needed.",
     after_help = "Start with `droidstate capture -o droidstate.toml` or `droidstate init`."
 )]
 struct Cli {
     /// Device serial (see `droidstate devices`). Defaults to $ANDROID_SERIAL or the only device.
-    #[arg(short, long, global = true)]
-    serial: Option<String>,
+    /// plan, apply, drift and undo take several: `-s A -s B` or `-s A,B`.
+    #[arg(short, long, global = true, value_delimiter = ',')]
+    serial: Vec<String>,
+
+    /// Run plan, apply, drift or undo on every attached device.
+    #[arg(long, global = true, conflicts_with = "serial")]
+    all_devices: bool,
 
     /// Profile file.
     #[arg(short, long, global = true, default_value = "droidstate.toml")]
@@ -97,11 +105,12 @@ enum Cmd {
     /// Show what differs between two devices, two profiles, or a device and
     /// a profile. Exit 0 if they match, 2 if they differ.
     #[command(
-        after_help = "Each side is a profile file or a device serial; `device` (or leaving B                             out) means the device picked by --serial / $ANDROID_SERIAL.
-                            Examples:
-                              droidstate compare old-phone.toml          # a capture vs this device
-                              droidstate compare SERIAL1 SERIAL2         # two attached devices
-                              droidstate compare work.toml home.toml     # two profiles"
+        after_help = "Each side is a profile file or a device serial; `device` (or leaving B \
+                      out) means the device picked by --serial / $ANDROID_SERIAL.\n\n\
+                      Examples:\n  \
+                        droidstate compare old-phone.toml          # a capture vs this device\n  \
+                        droidstate compare SERIAL1 SERIAL2         # two attached devices\n  \
+                        droidstate compare work.toml home.toml     # two profiles"
     )]
     Compare {
         /// First side: a profile file, a device serial, or `device`.
@@ -233,6 +242,160 @@ fn confirm(question: &str) -> Result<bool> {
     ))
 }
 
+/// What one device's apply came to.
+pub struct Applied {
+    pub applied: usize,
+    pub failed: usize,
+    /// Changes still pending when the device was read again afterwards.
+    pub pending: usize,
+    pub verified: bool,
+}
+
+/// Apply a plan to a device (already confirmed), save its undo snapshot,
+/// then read the device again to verify. Progress goes to `out`, either
+/// straight to the terminal or into one device's buffer.
+#[allow(clippy::too_many_arguments)]
+fn apply_plan(
+    target: &AdbTarget,
+    desired: &Desired,
+    plan: &plan::Plan,
+    force: bool,
+    installer: &NetInstaller,
+    store: &Store,
+    profile: &str,
+    out: &mut dyn FnMut(String),
+) -> Result<Applied> {
+    let mut snap = store.create(&plan.device, profile)?;
+    let report = apply::apply(target, installer, plan, Some(store), &mut snap, |ev| {
+        match ev {
+            Event::Start { change } if change.kind == plan::Kind::Install => out(format!(
+                "  {} {}\n",
+                paint(CYAN, "…"),
+                paint(DIM, &format!("installing {}", change.subject))
+            )),
+            Event::Start { .. } => {}
+            Event::Done { change, detail } => {
+                // Installs report what actually happened instead.
+                let what = match detail {
+                    Some(d) => format!("installed {d}"),
+                    None => format!("-> {}", change.to),
+                };
+                out(format!(
+                    "  {} {} {}\n",
+                    paint(GREEN, "✓"),
+                    change.subject,
+                    paint(DIM, &what)
+                ));
+            }
+            Event::Failed { change, error } => out(format!(
+                "  {} {}: {}\n",
+                paint(RED, "✗"),
+                change.subject,
+                error.lines().next().unwrap_or("")
+            )),
+        }
+    })?;
+    if !snap.entries.is_empty() {
+        out(format!(
+            "\n{}\n",
+            paint(
+                DIM,
+                &format!(
+                    "Snapshot {} saved. `droidstate undo` reverts this run.",
+                    snap.id
+                )
+            )
+        ));
+    }
+    if !report.unpinned.is_empty() {
+        out(format!(
+            "\n{}\n",
+            paint(
+                DIM,
+                "Pin these signers so a future install can't be swapped for someone else's APK:"
+            )
+        ));
+        for (pkg, signer) in &report.unpinned {
+            out(format!("    {}  cert = \"{signer}\"\n", paint(BOLD, pkg)));
+        }
+    }
+    // Verify: read the device again and see what didn't stick.
+    let after = plan::build(target, desired, PlanOptions { force })?;
+    if after.is_clean() {
+        out(format!(
+            "{}\n",
+            paint(
+                GREEN,
+                &format!(
+                    "Applied {} change(s). Verified: the device matches the profile.",
+                    report.applied
+                )
+            )
+        ));
+    } else {
+        out(format!(
+            "{}\n",
+            paint(
+                YELLOW,
+                &format!(
+                    "Applied {}, failed {}. {} change(s) still pending:",
+                    report.applied,
+                    report.failed.len(),
+                    after.changes.len()
+                )
+            )
+        ));
+        for c in &after.changes {
+            out(format!(
+                "    {} {}  {} -> {}\n",
+                paint(YELLOW, "~"),
+                c.subject,
+                c.from,
+                c.to
+            ));
+        }
+    }
+    Ok(Applied {
+        applied: report.applied,
+        failed: report.failed.len(),
+        pending: after.changes.len(),
+        verified: after.is_clean(),
+    })
+}
+
+/// Revert a snapshot (already confirmed). Returns how many steps failed.
+fn undo_snapshot(
+    target: &AdbTarget,
+    snap: &mut Snapshot,
+    store: &Store,
+    out: &mut dyn FnMut(String),
+) -> Result<usize> {
+    let report = apply::undo(target, snap, Some(store), |a, err| match err {
+        None => out(format!("  {} {}\n", paint(GREEN, "✓"), a.describe())),
+        Some(e) => out(format!(
+            "  {} {}: {}\n",
+            paint(RED, "✗"),
+            a.describe(),
+            e.lines().next().unwrap_or("")
+        )),
+    })?;
+    if report.failed.is_empty() {
+        out(format!("{}\n", paint(GREEN, "Reverted.")));
+    } else {
+        out(format!(
+            "{}\n",
+            paint(
+                YELLOW,
+                &format!(
+                    "{} step(s) failed; run `droidstate undo` again to retry them.",
+                    report.failed.len()
+                )
+            )
+        ));
+    }
+    Ok(report.failed.len())
+}
+
 fn write_new(path: &Path, text: &str, overwrite: bool) -> Result<()> {
     if path.exists() && !overwrite {
         bail!("{} already exists (use --overwrite)", path.display());
@@ -241,7 +404,23 @@ fn write_new(path: &Path, text: &str, overwrite: bool) -> Result<()> {
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
-    let serial = cli.serial.as_deref();
+    if cli.all_devices || cli.serial.len() > 1 {
+        let one = match &cli.cmd {
+            Cmd::Capture { .. } => Some("capture"),
+            Cmd::Compare { .. } => Some("compare"),
+            _ => None,
+        };
+        if let Some(name) = one {
+            bail!(
+                "`{name}` works on one device; pick it with --serial (compare can name two \
+                 devices: `droidstate compare SERIAL1 SERIAL2`)"
+            );
+        }
+        if let Some(code) = fleet::run(&cli)? {
+            return Ok(code);
+        }
+    }
+    let serial = cli.serial.first().map(String::as_str);
     match cli.cmd {
         Cmd::Plan { json, force } => {
             let desired = load_profile(&cli.file)?;
@@ -309,108 +488,22 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             let store = Store::open_default()?;
-            let mut snap = store.create(&plan.device, &cli.file.display().to_string())?;
             anstream::println!();
-            let report = apply::apply(
+            let done = apply_plan(
                 &target,
-                &NetInstaller::new().force(force),
+                &desired,
                 &plan,
-                Some(&store),
-                &mut snap,
-                |ev| match ev {
-                    Event::Start { change } if change.kind == plan::Kind::Install => {
-                        anstream::println!(
-                            "  {} {}",
-                            paint(CYAN, "…"),
-                            paint(DIM, &format!("installing {}", change.subject))
-                        );
-                    }
-                    Event::Start { .. } => {}
-                    Event::Done { change, detail } => {
-                        // Installs report what actually happened instead.
-                        let what = match detail {
-                            Some(d) => format!("installed {d}"),
-                            None => format!("-> {}", change.to),
-                        };
-                        anstream::println!(
-                            "  {} {} {}",
-                            paint(GREEN, "✓"),
-                            change.subject,
-                            paint(DIM, &what)
-                        );
-                    }
-                    Event::Failed { change, error } => {
-                        anstream::println!(
-                            "  {} {}: {}",
-                            paint(RED, "✗"),
-                            change.subject,
-                            error.lines().next().unwrap_or("")
-                        );
-                    }
-                },
+                force,
+                &NetInstaller::new().force(force),
+                &store,
+                &cli.file.display().to_string(),
+                &mut |s| anstream::print!("{s}"),
             )?;
-            if !snap.entries.is_empty() {
-                anstream::println!(
-                    "\n{}",
-                    paint(
-                        DIM,
-                        &format!(
-                            "Snapshot {} saved. `droidstate undo` reverts this run.",
-                            snap.id
-                        )
-                    )
-                );
-            }
-            if !report.unpinned.is_empty() {
-                anstream::println!(
-                    "\n{}",
-                    paint(
-                        DIM,
-                        "Pin these signers so a future install can't be swapped for someone else's APK:"
-                    )
-                );
-                for (pkg, signer) in &report.unpinned {
-                    anstream::println!("    {}  cert = \"{signer}\"", paint(BOLD, pkg));
-                }
-            }
-            // Verify: read the device again and see what didn't stick.
-            let after = plan::build(&target, &desired, PlanOptions { force })?;
-            if after.is_clean() {
-                anstream::println!(
-                    "{}",
-                    paint(
-                        GREEN,
-                        &format!(
-                            "Applied {} change(s). Verified: the device matches the profile.",
-                            report.applied
-                        )
-                    )
-                );
-                Ok(ExitCode::SUCCESS)
+            Ok(if done.verified {
+                ExitCode::SUCCESS
             } else {
-                anstream::println!(
-                    "{}",
-                    paint(
-                        YELLOW,
-                        &format!(
-                            "Applied {}, failed {}. {} change(s) still pending:",
-                            report.applied,
-                            report.failed.len(),
-                            after.changes.len()
-                        )
-                    )
-                );
-                for c in &after.changes {
-                    anstream::println!(
-                        "    {} {}  {} -> {}",
-                        paint(YELLOW, "~"),
-                        c.subject,
-                        c.from,
-                        c.to
-                    );
-                }
-                Ok(ExitCode::from(1))
-            }
+                ExitCode::from(1)
+            })
         }
 
         Cmd::Undo { list, id, yes } => {
@@ -476,31 +569,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             let mut snap = snap;
-            let report = apply::undo(&target, &mut snap, Some(&store), |a, err| match err {
-                None => anstream::println!("  {} {}", paint(GREEN, "✓"), a.describe()),
-                Some(e) => anstream::println!(
-                    "  {} {}: {}",
-                    paint(RED, "✗"),
-                    a.describe(),
-                    e.lines().next().unwrap_or("")
-                ),
-            })?;
-            if report.failed.is_empty() {
-                anstream::println!("{}", paint(GREEN, "Reverted."));
-                Ok(ExitCode::SUCCESS)
+            let failed =
+                undo_snapshot(&target, &mut snap, &store, &mut |s| anstream::print!("{s}"))?;
+            Ok(if failed == 0 {
+                ExitCode::SUCCESS
             } else {
-                anstream::println!(
-                    "{}",
-                    paint(
-                        YELLOW,
-                        &format!(
-                            "{} step(s) failed; run `droidstate undo` again to retry them.",
-                            report.failed.len()
-                        )
-                    )
-                );
-                Ok(ExitCode::from(1))
-            }
+                ExitCode::from(1)
+            })
         }
 
         Cmd::Capture {

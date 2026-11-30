@@ -1,7 +1,8 @@
 //! droidstate: declarative configuration for Android devices over ADB.
 //!
 //! Describe a phone in a `droidstate.toml` file — packages to remove or
-//! disable, apps to install, settings, permissions, app-ops and default apps —
+//! disable, apps to install, settings, permissions, app-ops, default apps,
+//! feature flags, Quick Settings —
 //! then `plan`, `apply`, detect `drift`, and `undo`.
 
 pub mod adb;

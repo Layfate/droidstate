@@ -1,5 +1,39 @@
 # Changelog
 
+## [0.4.0] - 2026-11-30
+
+### Added
+- Multi-device runs: `plan`, `apply`, `drift` and `undo` take `--all-devices`, or
+  several serials (`-s A -s B` / `-s A,B`). Devices are read in parallel, `apply` asks
+  once for all of them, blocked or unreachable devices are skipped while the rest go
+  ahead, and each device keeps its own undo snapshot. A summary line per device closes
+  every run; `--json` prints one entry per device. `drift` exits `1` if any device is
+  blocked or unreachable, else `2` if any drifted. `DROIDSTATE_DEVICES` sets how many
+  devices are worked on at once (default 8).
+- `[device_config.<namespace>]`: Android feature flags (`device_config`, Android 10+),
+  planned, verified, compared and undone like settings. `[device_config] sync =
+  "disabled" | "until_reboot" | "enabled"` controls whether Google Play services may
+  overwrite them (Android 12+); a plan that sets flags with sync on says so.
+- `[quick_settings] tiles`: the Quick Settings layout, in order, set through SystemUI
+  (`cmd statusbar set-tiles`), because Android 14+ writes back over direct edits to
+  `sysui_qs_tiles`. App tiles are `custom(package/.Service)`. Tiles of apps that aren't
+  installed are left out with a note, and layouts under six tiles get a warning.
+- `capture` records the tile layout (not with `--portable`) and a disabled flag sync.
+- Published on crates.io: `cargo install droidstate`.
+
+### Changed
+- Undo snapshots are kept per hardware serial *and* `android_id`. Devices that share a
+  serial (identical emulators, and cheap phones and TV boxes that all report
+  `0123456789ABCDEF`) used to share one undo history. Snapshots from 0.3 and older are
+  still found and undone.
+- When one run installs the same APK on several devices, it is downloaded once.
+
+### Fixed
+- A few messages (the keyboard error, the warning about removing an app you installed,
+  the battery note, and `compare --help`) had long runs of spaces in the middle.
+- `device_config delete` and other commands that print `Failed to ...` with exit code 0
+  are now reported as failures.
+
 ## [0.3.0] - 2026-11-29
 
 ### Added

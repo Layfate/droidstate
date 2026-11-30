@@ -32,6 +32,10 @@ pub struct State {
     /// Notification listeners each app ships, installed or not.
     pub listener_services: Vec<String>,
     pub dnd_access: BTreeSet<String>,
+    pub device_config: BTreeMap<String, BTreeMap<String, String>>,
+    pub dc_sync: String,
+    /// Stock tiles SystemUI knows; others are dropped from a layout.
+    pub stock_tiles: BTreeSet<String>,
 }
 
 impl State {
@@ -122,6 +126,40 @@ impl FakeDevice {
         ];
         s.listeners
             .insert("com.android.chrome/org.chromium.Listener".into());
+        s.device_config.insert(
+            "activity_manager".into(),
+            [
+                ("max_cached_processes", "32"),
+                ("push_messaging_over_quota_behavior", "1"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect(),
+        );
+        s.dc_sync = "none".into();
+        s.stock_tiles = [
+            "internet",
+            "bt",
+            "flashlight",
+            "dnd",
+            "alarm",
+            "airplane",
+            "rotation",
+            "battery",
+            "cast",
+            "dark",
+            "location",
+            "hotspot",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        s.settings.get_mut(&Namespace::Secure).unwrap().insert(
+            crate::android::QS_TILES_SETTING.into(),
+            "internet,bt,flashlight,dnd,alarm,airplane,rotation,battery,\
+             custom(com.android.chrome/org.chromium.QsTile)"
+                .into(),
+        );
         Self {
             info: DeviceInfo {
                 serial: "fake-1".into(),
@@ -131,6 +169,7 @@ impl FakeDevice {
                 sdk: 35,
                 release: "15".into(),
                 abis: vec!["x86_64".into(), "arm64-v8a".into()],
+                android_id: "f00dcafe12345678".into(),
             },
             state: RefCell::new(s),
             log: RefCell::new(Vec::new()),
@@ -239,6 +278,20 @@ impl Target for FakeDevice {
         })
     }
 
+    fn device_config(&self, namespace: &str) -> Result<BTreeMap<String, String>> {
+        Ok(self
+            .state
+            .borrow()
+            .device_config
+            .get(namespace)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn device_config_sync(&self) -> Result<String> {
+        Ok(self.state.borrow().dc_sync.clone())
+    }
+
     fn run(&self, action: &Action) -> Result<()> {
         let desc = action.describe();
         if let Some(f) = self.fail_on.borrow().as_deref()
@@ -288,6 +341,17 @@ impl Target for FakeDevice {
                 // Android forgets everything granted to an uninstalled app.
                 s.listeners.retain(|c| component_package(c) != package);
                 s.dnd_access.remove(package);
+                if let Some(t) = s
+                    .settings
+                    .get_mut(&Namespace::Secure)
+                    .and_then(|m| m.get_mut(crate::android::QS_TILES_SETTING))
+                {
+                    let kept: Vec<String> = crate::android::parse_tiles(t)
+                        .into_iter()
+                        .filter(|t| crate::android::tile_package(t) != Some(package.as_str()))
+                        .collect();
+                    *t = kept.join(",");
+                }
                 s.ime_enabled.retain(|c| component_package(c) != package);
                 if s.ime_default
                     .as_deref()
@@ -373,6 +437,50 @@ impl Target for FakeDevice {
             }
             Action::DisallowDndAccess { package } => {
                 s.dnd_access.remove(package);
+            }
+            Action::PutDeviceConfig {
+                namespace,
+                key,
+                value,
+            } => {
+                s.device_config
+                    .entry(namespace.clone())
+                    .or_default()
+                    .insert(key.clone(), value.clone());
+            }
+            Action::DeleteDeviceConfig { namespace, key } => {
+                let gone = s
+                    .device_config
+                    .get_mut(namespace)
+                    .and_then(|m| m.remove(key));
+                if gone.is_none() {
+                    bail!("Failed to delete {key} from {namespace}");
+                }
+                s.device_config.retain(|_, m| !m.is_empty());
+            }
+            Action::SetDeviceConfigSync { mode } => {
+                if !["none", "persistent", "until_reboot"].contains(&mode.as_str()) {
+                    bail!("Invalid sync disabled mode: {mode}");
+                }
+                s.dc_sync = mode.clone();
+            }
+            // Like SystemUI (API 35): unknown tiles and tiles of missing
+            // apps are dropped, and a layout under 6 tiles is ignored.
+            Action::SetQsTiles { tiles } => {
+                let kept: Vec<String> = tiles
+                    .iter()
+                    .filter(|t| match crate::android::tile_package(t) {
+                        Some(p) => s.installed(p),
+                        None => s.stock_tiles.contains(*t),
+                    })
+                    .cloned()
+                    .collect();
+                if kept.len() >= crate::android::MIN_QS_TILES {
+                    s.settings
+                        .entry(Namespace::Secure)
+                        .or_default()
+                        .insert(crate::android::QS_TILES_SETTING.into(), kept.join(","));
+                }
             }
             Action::InstallApk { .. } => bail!("use install()"),
         }
@@ -1362,5 +1470,239 @@ optimized = [\"com.android.shell\"]",
         assert!(c.only_a_counts && !c.is_same());
         let text = compare::text(&c, false);
         assert!(text.contains("only in A"), "{text}");
+    }
+
+    const FLAGS_AND_TILES: &str = r#"
+        [install]
+        "org.fossify.gallery" = "fdroid"
+
+        [device_config]
+        sync = "disabled"
+        [device_config.activity_manager]
+        max_cached_processes = 64
+        push_messaging_over_quota_behavior = { unset = true }
+        [device_config.privacy]
+        location_indicators_enabled = true
+
+        [quick_settings]
+        tiles = ["flashlight", "internet", "bt", "dnd", "dark", "rotation",
+                 "custom(org.fossify.gallery/.Tile)", "org.missing/.Tile"]
+    "#;
+
+    #[test]
+    fn device_config_and_tiles_apply_and_undo() {
+        let dev = FakeDevice::new();
+        let before = dev.snapshot();
+        let want = desired(FLAGS_AND_TILES);
+        let p = plan::build(&dev, &want, PlanOptions::default()).unwrap();
+        let rows: Vec<(Kind, &str, &str, &str)> = p
+            .changes
+            .iter()
+            .map(|c| (c.kind, c.subject.as_str(), c.from.as_str(), c.to.as_str()))
+            .collect();
+        use Kind::*;
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    Install,
+                    "org.fossify.gallery",
+                    "absent",
+                    "installed from F-Droid"
+                ),
+                (DeviceConfig, "server sync", "enabled", "disabled"),
+                (
+                    DeviceConfig,
+                    "activity_manager/max_cached_processes",
+                    "32",
+                    "64"
+                ),
+                (
+                    DeviceConfig,
+                    "activity_manager/push_messaging_over_quota_behavior",
+                    "1",
+                    "(unset)"
+                ),
+                (
+                    DeviceConfig,
+                    "privacy/location_indicators_enabled",
+                    "(unset)",
+                    "true"
+                ),
+                (
+                    QuickSettings,
+                    "tiles",
+                    "9 tiles",
+                    "7 tiles: flashlight, internet, bt, dnd, dark, rotation, \
+                     custom(org.fossify.gallery/.Tile)"
+                ),
+            ]
+        );
+        assert!(p.blockers.is_empty(), "{:?}", p.blockers);
+        // The tile of an app nobody installs is left out, with a note; sync
+        // is being disabled, so no hint about it.
+        assert!(
+            p.notes.iter().any(|n| n.contains("org.missing")),
+            "{:?}",
+            p.notes
+        );
+        assert!(
+            !p.notes.iter().any(|n| n == plan::SYNC_HINT),
+            "{:?}",
+            p.notes
+        );
+
+        let (store, dir) = temp_store("flags");
+        let mut snap = store.create(&dev.info, "test.toml").unwrap();
+        let report =
+            apply::apply(&dev, &FakeInstaller, &p, Some(&store), &mut snap, |_| {}).unwrap();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        let again = plan::build(&dev, &want, PlanOptions::default()).unwrap();
+        assert!(again.is_clean(), "left over: {:#?}", again.changes);
+
+        let mut stored = store.latest_active(&dev.info).unwrap().unwrap();
+        let r = apply::undo(&dev, &mut stored, Some(&store), |_, _| {}).unwrap();
+        assert!(r.failed.is_empty(), "{:?}", r.failed);
+        let after = dev.snapshot();
+        assert_eq!(after.device_config, before.device_config);
+        assert_eq!(after.dc_sync, before.dc_sync);
+        assert_eq!(
+            after.settings, before.settings,
+            "the old tile layout is back"
+        );
+        // Undo again: every step is already in place, nothing fails.
+        let mut stored = store.list(&dev.info).unwrap().pop().unwrap();
+        assert!(stored.undone);
+        let r = apply::undo(&dev, &mut stored, None, |_, _| {}).unwrap();
+        assert!(r.failed.is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn device_config_hints_and_old_androids() {
+        let dev = FakeDevice::new();
+        let flags = desired("[device_config.activity_manager]\nmax_cached_processes = 32");
+        let p = plan::build(&dev, &flags, PlanOptions::default()).unwrap();
+        assert!(p.is_clean(), "{:#?}", p.changes);
+        assert!(
+            p.notes.iter().any(|n| n == plan::SYNC_HINT),
+            "{:?}",
+            p.notes
+        );
+
+        let mut old = FakeDevice::new();
+        old.info.sdk = 30;
+        let p = plan::build(&old, &flags, PlanOptions::default()).unwrap();
+        assert!(p.blockers.is_empty(), "{:?}", p.blockers);
+        let sync = desired("[device_config]\nsync = \"disabled\"");
+        let p = plan::build(&old, &sync, PlanOptions::default()).unwrap();
+        assert!(p.blockers[0].contains("Android 12"), "{:?}", p.blockers);
+        old.info.sdk = 28;
+        let p = plan::build(&old, &flags, PlanOptions::default()).unwrap();
+        assert!(p.blockers[0].contains("Android 10"), "{:?}", p.blockers);
+    }
+
+    #[test]
+    fn short_tile_layouts_warn_and_unknown_tiles_stay_pending() {
+        let dev = FakeDevice::new();
+        let p = plan::build(
+            &dev,
+            &desired("[quick_settings]\ntiles = [\"bt\", \"flashlight\"]"),
+            PlanOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            p.changes[0]
+                .warning
+                .as_deref()
+                .unwrap()
+                .contains("fewer than 6")
+        );
+
+        // SystemUI drops a tile it doesn't know, so the change never sticks
+        // and `apply`'s verification reports it.
+        let want = desired(
+            "[quick_settings]\ntiles = [\"bt\", \"flashlight\", \"dnd\", \"dark\", \"rotation\", \"internet\", \"bogus\"]",
+        );
+        let p = plan::build(&dev, &want, PlanOptions::default()).unwrap();
+        let mut snap = crate::snapshot::Snapshot {
+            id: "t".into(),
+            created: String::new(),
+            device: dev.info.clone(),
+            profile: String::new(),
+            entries: Vec::new(),
+            undone: false,
+        };
+        apply::apply(&dev, &FakeInstaller, &p, None, &mut snap, |_| {}).unwrap();
+        let after = plan::build(&dev, &want, PlanOptions::default()).unwrap();
+        assert_eq!(after.changes.len(), 1);
+        assert_eq!(after.changes[0].from, "6 tiles", "all but the unknown one");
+    }
+
+    #[test]
+    fn capture_records_tiles_and_sync() {
+        let dev = FakeDevice::new();
+        dev.run(&Action::SetDeviceConfigSync {
+            mode: "persistent".into(),
+        })
+        .unwrap();
+        let opts = |all_settings, portable| capture::Options {
+            all_settings,
+            portable,
+            on_fdroid: None,
+        };
+        for all in [false, true] {
+            let text = capture::capture(&dev, &opts(all, false)).unwrap();
+            assert!(
+                text.contains("[device_config]\nsync = \"disabled\""),
+                "{text}"
+            );
+            assert!(
+                text.contains("\"custom(com.android.chrome/org.chromium.QsTile)\""),
+                "{text}"
+            );
+            assert!(!text.contains("sysui_qs_tiles"), "{text}");
+            let p = plan::build(&dev, &desired(&text), PlanOptions::default()).unwrap();
+            assert!(p.is_clean(), "{:#?}", p.changes);
+        }
+        let portable = capture::capture(&dev, &opts(false, true)).unwrap();
+        assert!(
+            !portable.contains(
+                "
+[quick_settings]"
+            ),
+            "{portable}"
+        );
+        assert!(
+            portable.contains("# [quick_settings] left out"),
+            "{portable}"
+        );
+    }
+
+    #[test]
+    fn compare_shows_flags_and_tiles() {
+        let dev = FakeDevice::new();
+        let a = crate::compare::Side::device(&dev).unwrap();
+        let b = crate::compare::Side::profile(desired(FLAGS_AND_TILES), "flags.toml".into());
+        let c = crate::compare::compare(&a, &b, false).unwrap();
+        let differ: Vec<(&str, Option<&str>, Option<&str>)> = c
+            .differ
+            .iter()
+            .filter(|r| matches!(r.kind, Kind::DeviceConfig | Kind::QuickSettings))
+            .map(|r| (r.subject.as_str(), r.a.as_deref(), r.b.as_deref()))
+            .collect();
+        assert_eq!(differ.len(), 5, "{differ:#?}");
+        assert!(differ.contains(&("server sync", Some("enabled"), Some("disabled"))));
+        assert!(differ.contains(&(
+            "activity_manager/max_cached_processes",
+            Some("32"),
+            Some("64")
+        )));
+        assert!(differ.contains(&(
+            "privacy/location_indicators_enabled",
+            Some("(unset)"),
+            Some("true")
+        )));
+        assert!(differ.iter().any(|(s, _, _)| *s == "tiles"));
     }
 }
