@@ -81,7 +81,9 @@ jobs:
       - name: Release notes from CHANGELOG
         run: |
           ver="${GITHUB_REF_NAME#v}"
-          awk -v v="$ver" '$0 ~ "^## \[?"v"\]?" {on=1; next} /^## / && on {exit} on' CHANGELOG.md > notes.md
+          # Plain string match: as a regex, "\[" loses its backslash inside an
+          # awk string and the pattern matched every "## " heading.
+          awk -v v="$ver" 'index($0, "## [" v "]") == 1 {on=1; next} /^## / && on {exit} on' CHANGELOG.md > notes.md
           [ -s notes.md ] || echo "Release ${GITHUB_REF_NAME}" > notes.md
       - name: Publish
         env:
