@@ -127,8 +127,12 @@ keep in git.
 ## 📥 Install
 
 **Prebuilt binaries** for Windows, macOS and Linux (x86_64 and ARM64) are on the
-[Releases](https://github.com/Layfate/droidstate/releases/latest) page (GitHub lists each
-file's SHA-256 next to it).
+[Releases](https://github.com/Layfate/droidstate/releases/latest) page. Each archive has
+signed build provenance, so you can check it was built from this repository:
+
+```sh
+gh attestation verify droidstate-v0.4.1-x86_64-unknown-linux-gnu.tar.gz -R Layfate/droidstate
+```
 
 **From source** (Rust 1.88+):
 
@@ -513,6 +517,9 @@ droidstate is built to be hard to hurt yourself with:
 - **Undo for everything.** Each change's inverse is computed from the device's state at
   plan time and journaled *as it happens*, so even an interrupted run can be undone.
   Undo skips steps that are already in effect, so it is safe to run twice.
+- **Pulled cables are fine.** If the device drops off mid-run, droidstate waits 45 seconds
+  for it. If it doesn't come back, the run stops and keeps what it did in the snapshot; a
+  command whose result was lost in the drop is journaled too, so undo still covers it.
 - **Verify after apply.** The device is re-read after every apply and anything that
   didn't stick is reported.
 - **Shared profiles can't run commands.** Every package, setting, permission and op name
@@ -575,13 +582,16 @@ lists) run on several adb streams at once. A 40-app profile plans in about a sec
 (`DROIDSTATE_PARALLEL=1` turns the parallel reads off).
 
 The parsers are tested against real output captured from an Android 15 emulator, and CI
-runs the full capture → apply → drift → undo cycle on an emulator and checks that the
-phone ends up byte-for-byte where it started.
+runs the full capture → apply → drift → undo cycle on Android 8 to 16 emulators, drops
+the adb connection in the middle of an apply, and checks that the phone ends up
+byte-for-byte where it started.
 
 </details>
 
 **Requires** Android 7+ (Android 10+ for default-app roles and `device_config` flags,
-Android 12+ for turning off flag sync).
+Android 12+ for turning off flag sync). The [compatibility matrix](docs/compatibility.md)
+lists which Android versions and features CI tests, and the physical devices that have
+been verified.
 
 ## 🗺️ Roadmap
 
@@ -592,6 +602,8 @@ Android 12+ for turning off flag sync).
 - [x] `compare` for devices and profiles; portable captures
 - [x] `device_config` feature flags and the Quick Settings layout
 - [x] Multi-device plan, apply, drift and undo for families and device farms
+- [ ] Verified on physical Pixel, Samsung, Xiaomi/HyperOS and other phones
+      ([help wanted](docs/compatibility.md#verifying-a-device))
 - [ ] Android TV profiles (TV home screens are already on the critical list); Fire TV and
       Quest once someone can test on the hardware
 - [ ] An on-device companion app (via Shizuku) so `apply` works without a computer
@@ -600,14 +612,17 @@ Android 12+ for turning off flag sync).
 
 ## 🤝 Contributing
 
-Issues and PRs are welcome, especially **profiles for specific phones**. A good profile:
+Issues and PRs are welcome, especially **device reports** (run the
+[verification steps](docs/compatibility.md#verifying-a-device) on your phone and fill in
+the form) and **profiles for specific phones**. A good profile:
 
 - disables rather than removes,
 - comments every package with what it is,
 - has been tried on a real device.
 
 Run `cargo test` before sending a PR; `tests/e2e.sh` runs the full cycle against a
-connected emulator.
+connected emulator (`E2E_PROFILE=compat` for Android 8 to 10). Security problems go
+through [SECURITY.md](SECURITY.md), not public issues.
 
 ## 📄 License
 
