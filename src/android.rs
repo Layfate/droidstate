@@ -1403,6 +1403,11 @@ impl AdbTarget {
         loop {
             match self.shell(cmd) {
                 Ok(out) => return Ok(out),
+                // `open` already waited for the device to come back; three
+                // more waits would only stall the run.
+                Err(e) if crate::adb::connection_lost(&e) == Some(crate::adb::Lost::Gone) => {
+                    return Err(e);
+                }
                 Err(e) if attempt < 3 => {
                     crate::adb::trace_line(&format!(
                         "read `{cmd}` failed ({e:#}); retrying in {wait:?}"

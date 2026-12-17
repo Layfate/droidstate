@@ -319,6 +319,36 @@ fn apply_plan(
             out(format!("    {}  cert = \"{signer}\"\n", paint(BOLD, pkg)));
         }
     }
+    if report.disconnected {
+        // Nothing to verify against: the device is gone.
+        out(format!(
+            "{}\n",
+            paint(
+                RED,
+                &format!(
+                    "The device disconnected and didn't come back. Applied {}, failed {}, \
+                     not attempted {}.",
+                    report.applied,
+                    report.failed.len(),
+                    report.not_attempted
+                )
+            )
+        ));
+        out(format!(
+            "{}\n",
+            paint(
+                DIM,
+                "Reconnect it, then run `droidstate apply` to finish, or `droidstate undo` \
+                 to revert what was done."
+            )
+        ));
+        return Ok(Applied {
+            applied: report.applied,
+            failed: report.failed.len(),
+            pending: report.failed.len() + report.not_attempted,
+            verified: false,
+        });
+    }
     // Verify: read the device again and see what didn't stick.
     let after = plan::build(target, desired, PlanOptions { force })?;
     if after.is_clean() {
@@ -379,7 +409,19 @@ fn undo_snapshot(
             e.lines().next().unwrap_or("")
         )),
     })?;
-    if report.failed.is_empty() {
+    if report.disconnected {
+        out(format!(
+            "{}\n",
+            paint(
+                YELLOW,
+                &format!(
+                    "The device disconnected; {} change(s) are still to undo. Reconnect it \
+                     and run `droidstate undo` again.",
+                    snap.entries.len()
+                )
+            )
+        ));
+    } else if report.failed.is_empty() {
         out(format!("{}\n", paint(GREEN, "Reverted.")));
     } else {
         out(format!(
