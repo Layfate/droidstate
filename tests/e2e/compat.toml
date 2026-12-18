@@ -1,0 +1,23 @@
+# Exercised by tests/e2e.sh (E2E_PROFILE=compat) on older emulators, where
+# droidstate.toml's newer features don't exist. Only what every Android 8+
+# google_apis image has, and no network installs.
+extends = ["droidstate:fast-animations"]
+
+[packages]
+disable = ["com.android.egg"]                  # the Android version easter egg
+
+[install]
+"dev.droidstate.fixture.plain" = { apk = "../fixtures/apk/plain.apk", cert = "3f1c7ffbfc802f79250bc6a7ac432361eff88ebd9bf30674e896719ac5ed1216" }
+"dev.droidstate.fixture.split" = { apk = ["../fixtures/apk/split-base.apk", "../fixtures/apk/split-xxhdpi.apk"], cert = "3f1c7ffbfc802f79250bc6a7ac432361eff88ebd9bf30674e896719ac5ed1216" }
+
+[settings.system]
+screen_off_timeout = 120000
+
+[permissions."dev.droidstate.fixture.plain"]
+grant = ["CAMERA"]
+
+[appops."dev.droidstate.fixture.plain"]
+RUN_IN_BACKGROUND = "ignore"
+
+[battery]
+unrestricted = ["dev.droidstate.fixture.plain"]

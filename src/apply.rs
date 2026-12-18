@@ -1,5 +1,6 @@
 //! Executing a [`Plan`] and undoing a [`Snapshot`].
 
+use crate::adb::Lost;
 use crate::android::{Action, Target, component_matches};
 use crate::fetch::Installer;
 use crate::plan::{Change, Plan};
@@ -24,6 +25,12 @@ pub enum Event<'a> {
 pub struct Report {
     pub applied: usize,
     pub failed: Vec<(String, String)>,
+    /// The device disconnected and didn't come back, so the run stopped.
+    /// Everything done before that is in the snapshot.
+    pub disconnected: bool,
+    /// Changes (apply) or snapshot entries (undo) never attempted because
+    /// the device disconnected.
+    pub not_attempted: usize,
     /// Apps installed without a signer pin: (package, signer SHA-256).
     pub unpinned: Vec<(String, String)>,
 }
@@ -111,7 +118,14 @@ fn run_action(
 }
 
 /// Apply every change in order. A failing change doesn't stop the others;
-/// each change's undo is journaled as soon as any of its actions ran.
+/// each change's undo is journaled as soon as any of its actions ran, or
+/// might have: when the connection drops mid-command. Undo checks each step
+/// against the device first, so journaling a change that never took effect
+/// is harmless, while missing one that did would leave it unrevertable.
+///
+/// If the device disconnects and doesn't come back (the adb layer has
+/// already waited for it), the run stops instead of failing every remaining
+/// change one wait at a time.
 pub fn apply(
     target: &dyn Target,
     installer: &dyn Installer,
@@ -124,7 +138,11 @@ pub fn apply(
     // Packages whose install failed: later changes to them are skipped
     // with a clear reason instead of failing with a confusing one.
     let mut failed_installs: Vec<String> = Vec::new();
-    for change in &plan.changes {
+    for (n, change) in plan.changes.iter().enumerate() {
+        if report.disconnected {
+            report.not_attempted = plan.changes.len() - n;
+            break;
+        }
         if let Some(pkg) = change.actions.iter().find_map(|a| {
             a.target_package()
                 .filter(|p| failed_installs.iter().any(|f| f == p))
@@ -136,6 +154,7 @@ pub fn apply(
         }
         on(Event::Start { change });
         let mut ran = 0;
+        let mut maybe_ran = false;
         let mut detail = None;
         let mut error = None;
         for a in &change.actions {
@@ -145,12 +164,17 @@ pub fn apply(
                     detail = detail.or(d);
                 }
                 Err(e) => {
+                    match crate::adb::connection_lost(&e) {
+                        Some(Lost::Dropped) => maybe_ran = true,
+                        Some(Lost::Gone) => report.disconnected = true,
+                        None => {}
+                    }
                     error = Some(format!("{e:#}"));
                     break;
                 }
             }
         }
-        if ran > 0 && !change.undo.is_empty() {
+        if (ran > 0 || maybe_ran) && !change.undo.is_empty() {
             snapshot.entries.push(Entry {
                 summary: format!(
                     "{} {}: {} -> {}",
@@ -271,7 +295,9 @@ pub fn satisfied(target: &dyn Target, a: &Action) -> Result<bool> {
 
 /// Run a snapshot's undo actions, newest change first. Steps whose effect is
 /// already in place are skipped. Entries that undo cleanly are dropped from
-/// the snapshot; failures stay so a re-run can retry them.
+/// the snapshot; failures stay so a re-run can retry them. If the device
+/// disconnects and doesn't come back, undo stops and keeps every entry it
+/// didn't finish.
 pub fn undo(
     target: &dyn Target,
     snapshot: &mut Snapshot,
@@ -281,15 +307,33 @@ pub fn undo(
     let mut report = Report::default();
     let mut failed_entries = Vec::new();
     for (i, entry) in snapshot.entries.iter().enumerate().rev() {
+        if report.disconnected {
+            failed_entries.push(i);
+            report.not_attempted += 1;
+            continue;
+        }
         let mut ok = true;
         for a in &entry.undo {
-            if satisfied(target, a).unwrap_or(false) {
-                on(a, None);
-                continue;
-            }
-            match target.run(a) {
+            let in_place = match satisfied(target, a) {
+                Ok(yes) => Ok(yes),
+                Err(e) if crate::adb::connection_lost(&e) == Some(Lost::Gone) => Err(e),
+                // A read that failed for another reason: just try the step.
+                Err(_) => Ok(false),
+            };
+            let result = match in_place {
+                Ok(true) => {
+                    on(a, None);
+                    continue;
+                }
+                Ok(false) => target.run(a),
+                Err(e) => Err(e),
+            };
+            match result {
                 Ok(()) => on(a, None),
                 Err(e) => {
+                    if crate::adb::connection_lost(&e) == Some(Lost::Gone) {
+                        report.disconnected = true;
+                    }
                     let msg = format!("{e:#}");
                     on(a, Some(&msg));
                     report.failed.push((a.describe(), msg));
