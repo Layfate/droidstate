@@ -60,7 +60,7 @@ version-gated in the code; the CI column is the evidence for them.
 | `[display] dark_mode` | 10 for a system-wide dark theme | 15, 16 |
 | `[input] keyboard` | 7 | 15, 16 |
 | `[notifications]` | 7 | 15, 16 |
-| `[device_config.*]` flags | 10, enforced | 15, 16 |
+| `[device_config.*]` flags | 10, enforced; 16 allows only allowlisted namespaces | 15, 16 |
 | `[device_config] sync` | 12, enforced | 15, 16 |
 | `[quick_settings]` | 7 | 15, 16 |
 | Undo after a dropped connection | 7 | 8.0, 10, 12, 13, 15, 16 |

@@ -421,7 +421,9 @@ Android reads them, and `{ unset = true }` deletes a flag. On phones with Google
 services, the server pushes its own values over local flags from time to time; that shows
 up as drift, and `sync = "disabled"` stops it (`device_config
 set_sync_disabled_for_tests persistent`, Android 12+). `"until_reboot"` disables it until
-the next restart and `"enabled"` turns it back on. Flags aren't captured, since most of the
+the next restart and `"enabled"` turns it back on. From Android 16, adb may only write
+flags in the namespaces Android allowlists for it; a flag outside them fails with
+`Permission denial for flag ...`. Flags aren't captured, since most of the
 hundreds on a phone are the server's; a disabled sync is.
 
 `[quick_settings] tiles` is the whole layout, in order. Stock tiles use SystemUI's names

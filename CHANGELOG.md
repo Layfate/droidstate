@@ -29,6 +29,8 @@
   Android 9. droidstate now uses `pm`, which is the same command from Android 9 on.
 - A captured profile with a debug Quick Settings tile such as `dbg:mem` (emulators and
   debug builds have them) can be read back. `:` used to be refused in tile names.
+- The end-to-end test's feature flag is in the `exo` namespace: Android 16 refuses adb
+  writes to flags outside an allowlist. The README says so.
 - A change that fails with a Java exception now shows the exception's message, such as
   `java.lang.SecurityException: ...`, not only `Exception occurred while executing`.
 

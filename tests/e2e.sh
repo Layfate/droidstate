@@ -99,7 +99,11 @@ step "the connection drops mid-apply, and undo still restores everything"
 "$DS" -f "$PROFILE" apply --yes > "$WORK/dropped.log" 2>&1 &
 apply_pid=$!
 kicks=0
-sleep 1
+# Start once apply has changed something: a small profile can finish in
+# under a second, before a drop on a timer would land.
+while kill -0 "$apply_pid" 2>/dev/null && ! grep -q '✓' "$WORK/dropped.log"; do
+  sleep 0.1
+done
 while kill -0 "$apply_pid" 2>/dev/null; do
   adb reconnect > /dev/null 2>&1 || true
   kicks=$((kicks + 1))
@@ -137,7 +141,7 @@ grep -q '^rkr.simplekeyboard.inputmethod/' "$WORK/ime.txt"
 [ "$(adb shell settings get global zen_mode | tr -d '\r')" = "1" ] || { echo "Do Not Disturb should be priority" >&2; exit 1; }
 
 step "device_config and Quick Settings took"
-[ "$(adb shell device_config get droidstate_e2e probe | tr -d '\r')" = "true" ] || { echo "flag droidstate_e2e/probe should be true" >&2; exit 1; }
+[ "$(adb shell device_config get exo droidstate_e2e_probe | tr -d '\r')" = "true" ] || { echo "flag exo/droidstate_e2e_probe should be true" >&2; exit 1; }
 [ "$(adb shell device_config get_sync_disabled_for_tests | tr -d '\r')" = "persistent" ] || { echo "device_config sync should be disabled" >&2; exit 1; }
 adb shell settings get secure sysui_qs_tiles | tee "$WORK/tiles.txt"
 grep -q '^flashlight,internet,bt,dnd,airplane,rotation,battery' "$WORK/tiles.txt"
@@ -180,7 +184,7 @@ diff -u "$WORK/before.toml" "$WORK/after.toml"
 
 if full; then
 step "the flag is gone and sync is back on"
-[ "$(adb shell device_config get droidstate_e2e probe | tr -d '\r')" = "null" ] || { echo "flag droidstate_e2e/probe should be unset" >&2; exit 1; }
+[ "$(adb shell device_config get exo droidstate_e2e_probe | tr -d '\r')" = "null" ] || { echo "flag exo/droidstate_e2e_probe should be unset" >&2; exit 1; }
 [ "$(adb shell device_config get_sync_disabled_for_tests | tr -d '\r')" = "none" ] || { echo "device_config sync should be enabled again" >&2; exit 1; }
 fi
 
