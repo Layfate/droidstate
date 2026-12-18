@@ -1,5 +1,46 @@
 # Changelog
 
+## [0.4.1] - 2026-12-18
+
+### Security
+- serde_json 1.0.157 (from 1.0.154): fixes RUSTSEC-2026-0649 (a `RawValue` built from a
+  `Map` skipped validation) and RUSTSEC-2026-0650 (stack overflow on deeply nested
+  input). 0.4.0's `Cargo.lock` was updated on December 11; this release ships it, and
+  `Cargo.toml` now requires the fixed version.
+- serde 1.0.230 and sha2 0.11.3: the versions 0.4.0 locked (serde 1.0.229, sha2 0.11.2)
+  have been yanked from crates.io.
+- Release archives come with signed build provenance (`gh attestation verify <file> -R
+  Layfate/droidstate`). The release workflow is read-only except for the job that
+  publishes, and CI checks dependencies against the RustSec advisory database
+  (cargo-deny) on every push.
+
+### Fixed
+- A device that disconnects mid-`apply` and doesn't come back within 45 seconds now
+  stops the run at once, with a message saying what to do next. It used to wait another
+  45 seconds (up to several minutes, with read retries) for every remaining change, and
+  then fail verification without a summary. `undo` stops the same way and keeps every
+  step it didn't finish for the next run.
+- A command whose result was lost when the connection dropped (the cable came out after
+  the command reached the phone) is now journaled in the undo snapshot. It used to be
+  left out, so `undo` couldn't revert it if it had taken effect. Undo checks each step
+  against the device first, so a command that never ran is skipped.
+- Disabling and re-enabling a package works on Android 8.x: it fails there with
+  `Unknown command: disable-user`, because only `pm` has these commands before
+  Android 9. droidstate now uses `pm`, which is the same command from Android 9 on.
+- A captured profile with a debug Quick Settings tile such as `dbg:mem` (emulators and
+  debug builds have them) can be read back. `:` used to be refused in tile names.
+- The end-to-end test's feature flag is in the `exo` namespace: Android 16 refuses adb
+  writes to flags outside an allowlist. The README says so.
+- A change that fails with a Java exception now shows the exception's message, such as
+  `java.lang.SecurityException: ...`, not only `Exception occurred while executing`.
+
+### Changed
+- `rust-version = "1.88"` is declared in `Cargo.toml` and checked in CI.
+- CI runs the end-to-end cycle on Android 8.0, 10, 12, 13, 15 and 16 emulators (only 15
+  before), and drops the adb connection in the middle of an `apply` to check that undo
+  still restores the device. See [docs/compatibility.md](docs/compatibility.md).
+- GitHub Actions updated to versions that run on Node.js 24 and pinned to commits.
+
 ## [0.4.0] - 2026-11-30
 
 ### Added

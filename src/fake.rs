@@ -537,6 +537,133 @@ impl Installer for FakeInstaller {
     }
 }
 
+/// A [`FakeDevice`] behind a cable that can be pulled: either the device
+/// vanishes (every later call fails the way `AdbServer::open` does after
+/// waiting for it), or one command runs but its exit status never arrives.
+pub struct Flaky<'a> {
+    pub dev: &'a FakeDevice,
+    /// Commands that still get through before the device vanishes.
+    pub runs_left: std::cell::Cell<Option<usize>>,
+    pub gone: std::cell::Cell<bool>,
+    /// The command whose description contains this runs on the device, but
+    /// the stream breaks before its exit code arrives.
+    pub drop_after: RefCell<Option<String>>,
+    /// Calls made while the device was gone; a run that keeps hammering a
+    /// missing device would wait 45 s on each of them.
+    pub calls_while_gone: std::cell::Cell<usize>,
+}
+
+impl<'a> Flaky<'a> {
+    pub fn new(dev: &'a FakeDevice) -> Self {
+        Self {
+            dev,
+            runs_left: Default::default(),
+            gone: Default::default(),
+            drop_after: Default::default(),
+            calls_while_gone: Default::default(),
+        }
+    }
+
+    pub fn reconnect(&self) {
+        self.gone.set(false);
+        self.runs_left.set(None);
+    }
+
+    fn link(&self) -> Result<()> {
+        if self.gone.get() {
+            self.calls_while_gone.set(self.calls_while_gone.get() + 1);
+            return Err(crate::adb::ConnectionLost::gone(
+                "`FAKE` did not come back within 45s (device offline)",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Before a command that changes the device.
+    fn send(&self) -> Result<()> {
+        self.link()?;
+        if let Some(n) = self.runs_left.get() {
+            if n == 0 {
+                self.gone.set(true);
+                return self.link();
+            }
+            self.runs_left.set(Some(n - 1));
+        }
+        Ok(())
+    }
+}
+
+impl Target for Flaky<'_> {
+    fn info(&self) -> Result<DeviceInfo> {
+        self.link()?;
+        self.dev.info()
+    }
+    fn packages(&self) -> Result<PackageInventory> {
+        self.link()?;
+        self.dev.packages()
+    }
+    fn settings(&self, ns: Namespace) -> Result<BTreeMap<String, String>> {
+        self.link()?;
+        self.dev.settings(ns)
+    }
+    fn permissions(&self, pkg: &str) -> Result<Option<PkgPermissions>> {
+        self.link()?;
+        self.dev.permissions(pkg)
+    }
+    fn appop(&self, pkg: &str, op: &str) -> Result<String> {
+        self.link()?;
+        self.dev.appop(pkg, op)
+    }
+    fn role_holders(&self, role: &str) -> Result<Vec<String>> {
+        self.link()?;
+        self.dev.role_holders(role)
+    }
+    fn night_mode(&self) -> Result<String> {
+        self.link()?;
+        self.dev.night_mode()
+    }
+    fn power_whitelist(&self) -> Result<PowerWhitelist> {
+        self.link()?;
+        self.dev.power_whitelist()
+    }
+    fn input_methods(&self) -> Result<InputMethods> {
+        self.link()?;
+        self.dev.input_methods()
+    }
+    fn notifications(&self) -> Result<Notifications> {
+        self.link()?;
+        self.dev.notifications()
+    }
+    fn device_config(&self, namespace: &str) -> Result<BTreeMap<String, String>> {
+        self.link()?;
+        self.dev.device_config(namespace)
+    }
+    fn device_config_sync(&self) -> Result<String> {
+        self.link()?;
+        self.dev.device_config_sync()
+    }
+    fn features(&self) -> Result<BTreeSet<String>> {
+        self.link()?;
+        self.dev.features()
+    }
+    fn run(&self, action: &Action) -> Result<()> {
+        self.send()?;
+        self.dev.run(action)?;
+        if let Some(d) = self.drop_after.borrow().as_deref()
+            && action.describe().contains(d)
+        {
+            return Err(crate::adb::ConnectionLost::dropped(
+                "device closed the shell without an exit code",
+            ));
+        }
+        Ok(())
+    }
+    fn install(&self, apks: &[Vec<u8>]) -> Result<()> {
+        self.send()?;
+        self.dev.install(apks)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1704,5 +1831,277 @@ optimized = [\"com.android.shell\"]",
             Some("true")
         )));
         assert!(differ.iter().any(|(s, _, _)| *s == "tiles"));
+    }
+
+    // ------------------------------------------------- disconnects mid-run
+
+    /// Everything the PROFILE touches is back where it started.
+    fn assert_restored(before: &State, after: &State) {
+        assert_eq!(after.user_apps, before.user_apps);
+        assert_eq!(after.removed, before.removed);
+        assert_eq!(after.disabled, before.disabled);
+        assert_eq!(after.settings, before.settings);
+        assert_eq!(after.roles, before.roles);
+        assert_eq!(after.night_mode, before.night_mode);
+        assert_eq!(after.power, before.power);
+        assert_eq!(
+            after.perms.get("com.android.chrome"),
+            before.perms.get("com.android.chrome")
+        );
+        for ((pkg, op), mode) in &after.appops {
+            assert_eq!(mode, "default", "{pkg} {op}");
+        }
+    }
+
+    #[test]
+    fn a_dropped_stream_still_journals_the_undo() {
+        let dev = FakeDevice::new();
+        let before = dev.snapshot();
+        let link = Flaky::new(&dev);
+        *link.drop_after.borrow_mut() = Some("disable com.google.android.youtube".into());
+        let p = plan::build(&link, &desired(PROFILE), PlanOptions::default()).unwrap();
+        let (store, dir) = temp_store("dropped");
+        let mut snap = store.create(&dev.info, "test.toml").unwrap();
+        let r = apply::apply(&link, &FakeInstaller, &p, Some(&store), &mut snap, |_| {}).unwrap();
+
+        // The command ran, but its exit code never arrived: droidstate
+        // can't tell, so it reports a failure and carries on...
+        assert_eq!(r.failed.len(), 1, "{:?}", r.failed);
+        assert!(
+            r.failed[0].1.contains("connection dropped"),
+            "{:?}",
+            r.failed
+        );
+        assert!(!r.disconnected);
+        assert_eq!(r.applied, p.changes.len() - 1);
+        assert!(
+            dev.snapshot()
+                .disabled
+                .contains("com.google.android.youtube")
+        );
+        // ...and journals the undo anyway, since the change may have happened.
+        assert!(
+            snap.entries
+                .iter()
+                .any(|e| e.summary.contains("com.google.android.youtube:")),
+            "{:#?}",
+            snap.entries
+        );
+
+        *link.drop_after.borrow_mut() = None;
+        let mut stored = store.latest_active(&dev.info).unwrap().unwrap();
+        let u = apply::undo(&link, &mut stored, Some(&store), |_, _| {}).unwrap();
+        assert!(u.failed.is_empty(), "{:?}", u.failed);
+        assert_restored(&before, &dev.snapshot());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_dropped_stream_for_a_command_that_never_ran_undoes_cleanly() {
+        // Same as above, but the device never got the command: the journaled
+        // undo must find it already in place and skip it, not fail or flip it.
+        let dev = FakeDevice::new();
+        let before = dev.snapshot();
+        let link = Flaky::new(&dev);
+        *dev.fail_on.borrow_mut() = Some("disable com.google.android.youtube".into());
+        let p = plan::build(&link, &desired(PROFILE), PlanOptions::default()).unwrap();
+        let mut snap = Store::at("unused").create(&dev.info, "t").unwrap();
+        // Make the simulated failure look like a dropped stream.
+        struct Dropping<'a>(&'a Flaky<'a>);
+        impl Target for Dropping<'_> {
+            fn info(&self) -> Result<DeviceInfo> {
+                self.0.info()
+            }
+            fn packages(&self) -> Result<PackageInventory> {
+                self.0.packages()
+            }
+            fn settings(&self, ns: Namespace) -> Result<BTreeMap<String, String>> {
+                self.0.settings(ns)
+            }
+            fn permissions(&self, pkg: &str) -> Result<Option<PkgPermissions>> {
+                self.0.permissions(pkg)
+            }
+            fn appop(&self, pkg: &str, op: &str) -> Result<String> {
+                self.0.appop(pkg, op)
+            }
+            fn role_holders(&self, role: &str) -> Result<Vec<String>> {
+                self.0.role_holders(role)
+            }
+            fn night_mode(&self) -> Result<String> {
+                self.0.night_mode()
+            }
+            fn power_whitelist(&self) -> Result<PowerWhitelist> {
+                self.0.power_whitelist()
+            }
+            fn input_methods(&self) -> Result<InputMethods> {
+                self.0.input_methods()
+            }
+            fn notifications(&self) -> Result<Notifications> {
+                self.0.notifications()
+            }
+            fn device_config(&self, namespace: &str) -> Result<BTreeMap<String, String>> {
+                self.0.device_config(namespace)
+            }
+            fn device_config_sync(&self) -> Result<String> {
+                self.0.device_config_sync()
+            }
+            fn features(&self) -> Result<BTreeSet<String>> {
+                self.0.features()
+            }
+            fn run(&self, action: &Action) -> Result<()> {
+                self.0.run(action).map_err(|e| {
+                    crate::adb::ConnectionLost::dropped(format!("{e:#}, then the stream broke"))
+                })
+            }
+            fn install(&self, apks: &[Vec<u8>]) -> Result<()> {
+                self.0.install(apks)
+            }
+        }
+        let t = Dropping(&link);
+        let r = apply::apply(&t, &FakeInstaller, &p, None, &mut snap, |_| {}).unwrap();
+        assert_eq!(r.failed.len(), 1, "{:?}", r.failed);
+        assert!(
+            !dev.snapshot()
+                .disabled
+                .contains("com.google.android.youtube")
+        );
+        assert!(
+            snap.entries
+                .iter()
+                .any(|e| e.summary.contains("com.google.android.youtube:"))
+        );
+        *dev.fail_on.borrow_mut() = None;
+        let u = apply::undo(&t, &mut snap, None, |_, _| {}).unwrap();
+        assert!(u.failed.is_empty(), "{:?}", u.failed);
+        assert!(snap.undone);
+        assert_restored(&before, &dev.snapshot());
+    }
+
+    #[test]
+    fn a_device_that_vanishes_mid_apply_stops_the_run_and_undoes_after_reconnecting() {
+        let dev = FakeDevice::new();
+        let before = dev.snapshot();
+        let link = Flaky::new(&dev);
+        let p = plan::build(&link, &desired(PROFILE), PlanOptions::default()).unwrap();
+        assert!(p.changes.len() > 8, "{}", p.changes.len());
+        link.runs_left.set(Some(5));
+        let (store, dir) = temp_store("vanished");
+        let mut snap = store.create(&dev.info, "test.toml").unwrap();
+        let r = apply::apply(&link, &FakeInstaller, &p, Some(&store), &mut snap, |_| {}).unwrap();
+
+        assert!(r.disconnected);
+        assert_eq!(r.failed.len(), 1, "{:?}", r.failed);
+        assert!(
+            r.failed[0].1.contains("device disconnected"),
+            "{:?}",
+            r.failed
+        );
+        assert!(r.not_attempted > 0);
+        assert_eq!(
+            r.applied + r.failed.len() + r.not_attempted,
+            p.changes.len()
+        );
+        // It stopped at the first sign instead of waiting on every change.
+        assert_eq!(link.calls_while_gone.get(), 1);
+        // Everything that happened is on disk.
+        let stored = store.latest_active(&dev.info).unwrap().unwrap();
+        assert_eq!(stored.entries.len(), snap.entries.len());
+        assert!(!stored.entries.is_empty());
+
+        // Undo while it's still gone: stops at once and loses nothing.
+        let mut stored = store.latest_active(&dev.info).unwrap().unwrap();
+        let n = stored.entries.len();
+        let u = apply::undo(&link, &mut stored, Some(&store), |_, _| {}).unwrap();
+        assert!(u.disconnected);
+        assert_eq!(u.not_attempted, n - 1);
+        assert_eq!(link.calls_while_gone.get(), 2);
+        let kept = store.latest_active(&dev.info).unwrap().unwrap();
+        assert_eq!(kept.entries.len(), n);
+
+        // Plug it back in and undo again, as the message says.
+        link.reconnect();
+        let mut stored = store.latest_active(&dev.info).unwrap().unwrap();
+        let u = apply::undo(&link, &mut stored, Some(&store), |_, _| {}).unwrap();
+        assert!(u.failed.is_empty() && !u.disconnected, "{:?}", u.failed);
+        assert_restored(&before, &dev.snapshot());
+        assert!(store.latest_active(&dev.info).unwrap().is_none());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn finishing_an_interrupted_apply_then_undoing_both_runs() {
+        let dev = FakeDevice::new();
+        let before = dev.snapshot();
+        let link = Flaky::new(&dev);
+        let want = desired(PROFILE);
+        let (store, dir) = temp_store("finish");
+
+        let p = plan::build(&link, &want, PlanOptions::default()).unwrap();
+        link.runs_left.set(Some(7));
+        let mut first = store.create(&dev.info, "test.toml").unwrap();
+        let r = apply::apply(&link, &FakeInstaller, &p, Some(&store), &mut first, |_| {}).unwrap();
+        assert!(r.disconnected);
+
+        // Reconnect, plan again (only what's left), apply the rest.
+        link.reconnect();
+        let rest = plan::build(&link, &want, PlanOptions::default()).unwrap();
+        assert!(rest.changes.len() < p.changes.len());
+        let mut second = store.create(&dev.info, "test.toml").unwrap();
+        let r = apply::apply(
+            &link,
+            &FakeInstaller,
+            &rest,
+            Some(&store),
+            &mut second,
+            |_| {},
+        )
+        .unwrap();
+        assert!(r.failed.is_empty() && !r.disconnected, "{:?}", r.failed);
+        assert!(
+            plan::build(&link, &want, PlanOptions::default())
+                .unwrap()
+                .is_clean()
+        );
+
+        // `droidstate undo` twice takes the device all the way back.
+        for _ in 0..2 {
+            let mut s = store.latest_active(&dev.info).unwrap().unwrap();
+            let u = apply::undo(&link, &mut s, Some(&store), |_, _| {}).unwrap();
+            assert!(u.failed.is_empty(), "{:?}", u.failed);
+        }
+        assert!(store.latest_active(&dev.info).unwrap().is_none());
+        assert_restored(&before, &dev.snapshot());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_device_that_vanishes_mid_undo_keeps_the_rest_for_a_retry() {
+        let dev = FakeDevice::new();
+        let before = dev.snapshot();
+        let link = Flaky::new(&dev);
+        let p = plan::build(&link, &desired(PROFILE), PlanOptions::default()).unwrap();
+        let (store, dir) = temp_store("undo-vanished");
+        let mut snap = store.create(&dev.info, "test.toml").unwrap();
+        let r = apply::apply(&link, &FakeInstaller, &p, Some(&store), &mut snap, |_| {}).unwrap();
+        assert!(r.failed.is_empty(), "{:?}", r.failed);
+        let total = snap.entries.len();
+
+        link.runs_left.set(Some(3));
+        let mut stored = store.latest_active(&dev.info).unwrap().unwrap();
+        let u = apply::undo(&link, &mut stored, Some(&store), |_, _| {}).unwrap();
+        assert!(u.disconnected);
+        assert_eq!(link.calls_while_gone.get(), 1);
+        let left = store.latest_active(&dev.info).unwrap().unwrap();
+        assert!(!left.undone);
+        assert!(left.entries.len() < total && !left.entries.is_empty());
+        assert_eq!(left.entries.len(), u.not_attempted + u.failed.len());
+
+        link.reconnect();
+        let mut stored = store.latest_active(&dev.info).unwrap().unwrap();
+        let u = apply::undo(&link, &mut stored, Some(&store), |_, _| {}).unwrap();
+        assert!(u.failed.is_empty(), "{:?}", u.failed);
+        assert_restored(&before, &dev.snapshot());
+        assert!(store.latest_active(&dev.info).unwrap().is_none());
+        std::fs::remove_dir_all(dir).ok();
     }
 }

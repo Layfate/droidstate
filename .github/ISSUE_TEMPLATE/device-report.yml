@@ -1,0 +1,63 @@
+name: Device report
+description: droidstate on a physical phone or tablet, working or not
+title: "Device report: <maker> <model>, Android <version>"
+labels: ["device report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing! Reports fill in [docs/compatibility.md](https://github.com/Layfate/droidstate/blob/main/docs/compatibility.md);
+        the steps they refer to are under "Verifying a device" there.
+  - type: input
+    id: device
+    attributes:
+      label: Device
+      description: Maker and model, as `droidstate devices` shows it.
+      placeholder: Xiaomi Redmi Note 13 Pro (23117RA68G)
+    validations:
+      required: true
+  - type: input
+    id: software
+    attributes:
+      label: Android and maker software version
+      placeholder: Android 15, HyperOS 2.0.6
+    validations:
+      required: true
+  - type: input
+    id: droidstate
+    attributes:
+      label: droidstate version
+      description: "`droidstate --version`"
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Connection
+      options:
+        - USB
+        - Wireless debugging
+        - Both
+    validations:
+      required: true
+  - type: checkboxes
+    id: steps
+    attributes:
+      label: What worked
+      options:
+        - label: "Plan and apply: nothing failed or stayed pending"
+        - label: "Drift: exit 0 right after apply"
+        - label: "Disconnect mid-apply: droidstate stopped cleanly and kept a snapshot"
+        - label: "Undo: the device is back at the baseline (`drift` against the capture exits 0)"
+  - type: textarea
+    id: profile
+    attributes:
+      label: Profile used
+      description: "`tests/e2e/compat.toml`, or paste your own."
+      render: toml
+  - type: textarea
+    id: output
+    attributes:
+      label: Anything that failed
+      description: The output of the failing command, ideally with `DROIDSTATE_TRACE=1` set.
+      render: console

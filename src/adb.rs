@@ -78,6 +78,62 @@ macro_rules! trace {
 /// How long to wait for a device that went offline mid-run.
 pub const RECONNECT_WAIT: Duration = Duration::from_secs(45);
 
+/// How a device stopped answering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lost {
+    /// Still unreachable after [`RECONNECT_WAIT`]: the command was never sent.
+    Gone,
+    /// The stream broke after the command was sent (cable pulled, Wi-Fi
+    /// dropped, adbd restarted), so it may or may not have run.
+    Dropped,
+}
+
+/// The error for a device that stopped answering. Look for it with
+/// [`connection_lost`]; it survives any `.context()` added on top.
+#[derive(Debug)]
+pub struct ConnectionLost {
+    pub kind: Lost,
+    pub detail: String,
+}
+
+impl ConnectionLost {
+    pub fn gone(detail: impl Into<String>) -> anyhow::Error {
+        anyhow::Error::new(Self {
+            kind: Lost::Gone,
+            detail: detail.into(),
+        })
+    }
+
+    pub fn dropped(detail: impl Into<String>) -> anyhow::Error {
+        anyhow::Error::new(Self {
+            kind: Lost::Dropped,
+            detail: detail.into(),
+        })
+    }
+}
+
+impl std::fmt::Display for ConnectionLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.kind {
+            Lost::Gone => write!(f, "device disconnected: {}", self.detail),
+            Lost::Dropped => write!(
+                f,
+                "connection dropped before the command finished: {}",
+                self.detail
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ConnectionLost {}
+
+/// Did this error come from a device that stopped answering, and how?
+pub fn connection_lost(e: &anyhow::Error) -> Option<Lost> {
+    e.chain()
+        .find_map(|c| c.downcast_ref::<ConnectionLost>())
+        .map(|c| c.kind)
+}
+
 const SHELL_ID_STDIN: u8 = 0;
 const SHELL_ID_STDOUT: u8 = 1;
 const SHELL_ID_STDERR: u8 = 2;
@@ -226,9 +282,15 @@ impl AdbServer {
                         || msg.contains("no devices")
                         || msg.contains("connecting")
                         || msg.contains("authorizing");
-                    if !transient || started.elapsed() >= RECONNECT_WAIT {
+                    if !transient {
                         return Err(e)
                             .with_context(|| format!("device `{serial}` is not available"));
+                    }
+                    if started.elapsed() >= RECONNECT_WAIT {
+                        return Err(ConnectionLost::gone(format!(
+                            "`{serial}` did not come back within {}s ({msg})",
+                            RECONNECT_WAIT.as_secs()
+                        )));
                     }
                     trace!("device {serial}: {msg}; waiting for it to come back");
                     std::thread::sleep(Duration::from_millis(500));
@@ -245,10 +307,13 @@ impl AdbServer {
     pub fn shell(&self, serial: &str, cmd: &str) -> Result<ShellOutput> {
         let t = std::time::Instant::now();
         let mut s = self.open(serial, &format!("shell,v2,raw:{cmd}"))?;
+        // The command is running from here on: a broken stream no longer
+        // means it didn't happen.
         // We never send stdin; tell the remote side so commands that read it
         // don't hang.
-        write_shell_packet(&mut s, SHELL_ID_CLOSE_STDIN, &[])?;
-        let out = read_shell_v2(&mut s);
+        let out = write_shell_packet(&mut s, SHELL_ID_CLOSE_STDIN, &[])
+            .and_then(|()| read_shell_v2(&mut s))
+            .map_err(|e| ConnectionLost::dropped(format!("{e:#}")));
         trace!(
             "{:>6}ms  {cmd}  -> {:?}",
             t.elapsed().as_millis(),
@@ -289,8 +354,10 @@ impl AdbServer {
             // The command's own result is more useful than a broken pipe.
             match (out, wrote) {
                 (Ok(o), _) => Ok(o),
-                (Err(e), Err(w)) => Err(e.context(format!("while sending stdin: {w:#}"))),
-                (Err(e), Ok(())) => Err(e),
+                (Err(e), Err(w)) => Err(ConnectionLost::dropped(format!(
+                    "{e:#} (while sending stdin: {w:#})"
+                ))),
+                (Err(e), Ok(())) => Err(ConnectionLost::dropped(format!("{e:#}"))),
             }
         });
         trace!(
@@ -480,5 +547,17 @@ mod tests {
         let mut buf = vec![SHELL_ID_STDOUT, 2, 0, 0, 0, b'h', b'i'];
         assert!(read_shell_v2(&mut buf.as_slice()).is_err());
         buf.clear();
+    }
+
+    #[test]
+    fn connection_lost_survives_context() {
+        let e = ConnectionLost::dropped("device closed the shell without an exit code")
+            .context("Android refused to make x the browser app")
+            .context("one more layer");
+        assert_eq!(connection_lost(&e), Some(Lost::Dropped));
+        assert!(format!("{e:#}").contains("connection dropped"));
+        let e = ConnectionLost::gone("`ABC` did not come back").context("reading settings");
+        assert_eq!(connection_lost(&e), Some(Lost::Gone));
+        assert_eq!(connection_lost(&anyhow!("Failure [not installed]")), None);
     }
 }
