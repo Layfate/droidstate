@@ -24,6 +24,13 @@
   the command reached the phone) is now journaled in the undo snapshot. It used to be
   left out, so `undo` couldn't revert it if it had taken effect. Undo checks each step
   against the device first, so a command that never ran is skipped.
+- Disabling and re-enabling a package works on Android 8.x: it fails there with
+  `Unknown command: disable-user`, because only `pm` has these commands before
+  Android 9. droidstate now uses `pm`, which is the same command from Android 9 on.
+- A captured profile with a debug Quick Settings tile such as `dbg:mem` (emulators and
+  debug builds have them) can be read back. `:` used to be refused in tile names.
+- A change that fails with a Java exception now shows the exception's message, such as
+  `java.lang.SecurityException: ...`, not only `Exception occurred while executing`.
 
 ### Changed
 - `rust-version = "1.88"` is declared in `Cargo.toml` and checked in CI.

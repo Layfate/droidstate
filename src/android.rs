@@ -580,7 +580,8 @@ pub const QS_TILES_SETTING: &str = "sysui_qs_tiles";
 pub const MIN_QS_TILES: usize = 6;
 
 /// A tile as `sysui_qs_tiles` spells it: a stock tile (`internet`, `bt`,
-/// `flashlight`, ...), or `custom(pkg/.Service)` for an app's tile. An app
+/// `flashlight`, ... and debug builds' `dbg:mem`), or `custom(pkg/.Service)`
+/// for an app's tile. An app
 /// tile may also be written as just `pkg/.Service`. Returns `None` for
 /// anything else.
 pub fn normalize_tile(s: &str) -> Option<String> {
@@ -596,7 +597,7 @@ pub fn normalize_tile(s: &str) -> Option<String> {
         }
         Some(_) => None,
         None => all_chars(s, |c| {
-            c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')
         })
         .then(|| s.to_string()),
     }
@@ -978,10 +979,12 @@ impl Action {
             Action::RestoreForUser { package } => {
                 format!("cmd package install-existing --user 0 {}", q(package))
             }
+            // `pm`, not `cmd package`: Android 8 only has these in `pm`,
+            // and from Android 9 `pm` is `cmd package`.
             Action::Disable { package } => {
-                format!("cmd package disable-user --user 0 {}", q(package))
+                format!("pm disable-user --user 0 {}", q(package))
             }
-            Action::Enable { package } => format!("cmd package enable --user 0 {}", q(package)),
+            Action::Enable { package } => format!("pm enable --user 0 {}", q(package)),
             Action::InstallApk { .. } => return None,
             Action::Uninstall { package } => format!("cmd package uninstall {}", q(package)),
             Action::PutSetting {
@@ -1204,6 +1207,19 @@ pub fn output_failed(out: &ShellOutput) -> Option<String> {
             text
         }
     })
+}
+
+/// One line that says why a command failed. Java tools put
+/// `Exception occurred while executing 'put':` first and the reason, such as
+/// `java.lang.SecurityException: ...`, on the next line, so a first line
+/// that ends in `:` is followed by the next one that says something.
+pub fn error_summary(error: &str) -> String {
+    let mut lines = error.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next().unwrap_or("");
+    match lines.next() {
+        Some(next) if first.ends_with(':') => format!("{first} {next}"),
+        _ => first.to_string(),
+    }
 }
 
 // -------------------------------------------------------------------- target
@@ -2100,6 +2116,8 @@ feature:android.hardware.vulkan.level=1
     #[test]
     fn quick_settings_tiles() {
         assert_eq!(normalize_tile("flashlight").as_deref(), Some("flashlight"));
+        // Debug builds and emulators add tiles like this one.
+        assert_eq!(normalize_tile("dbg:mem").as_deref(), Some("dbg:mem"));
         // App tiles: any spelling becomes SystemUI's short form.
         for t in [
             "org.x/.Tile",
@@ -2135,5 +2153,20 @@ feature:android.hardware.vulkan.level=1
             .unwrap(),
             "cmd statusbar set-tiles 'internet,custom(org.x/.Tile)'"
         );
+    }
+
+    #[test]
+    fn error_summary_keeps_the_reason() {
+        assert_eq!(
+            error_summary(
+                "Exception occurred while executing 'put':\njava.lang.SecurityException: nope\n\tat x.y(Z.java:1)\n"
+            ),
+            "Exception occurred while executing 'put': java.lang.SecurityException: nope"
+        );
+        assert_eq!(
+            error_summary("Failure [DELETE_FAILED]\nmore"),
+            "Failure [DELETE_FAILED]"
+        );
+        assert_eq!(error_summary(""), "");
     }
 }

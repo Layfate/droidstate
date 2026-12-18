@@ -291,7 +291,7 @@ fn apply_plan(
                 "  {} {}: {}\n",
                 paint(RED, "✗"),
                 change.subject,
-                error.lines().next().unwrap_or("")
+                droidstate::android::error_summary(&error)
             )),
         }
     })?;
@@ -406,7 +406,7 @@ fn undo_snapshot(
             "  {} {}: {}\n",
             paint(RED, "✗"),
             a.describe(),
-            e.lines().next().unwrap_or("")
+            droidstate::android::error_summary(e)
         )),
     })?;
     if report.disconnected {
