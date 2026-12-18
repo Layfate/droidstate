@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.4.1] - 2026-12-17
+## [0.4.1] - 2026-12-18
 
 ### Security
 - serde_json 1.0.157 (from 1.0.154): fixes RUSTSEC-2026-0649 (a `RawValue` built from a
